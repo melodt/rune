@@ -182,7 +182,7 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");
     assert_eq!(image_jxl, vec!["runtime", "icc", "dep:jxl-oxide"]);
     let rune_jxl = feature_list(&rune_manifest, "jxl").expect("rune manifest must declare a jxl feature");
-    assert_eq!(rune_jxl, vec!["rune-image/jxl"]);
+    assert_eq!(rune_jxl, vec!["rune-image?/jxl"]);
 }
 
 fn feature_list<'a>(manifest: &'a str, feature: &str) -> Option<Vec<&'a str>> {
@@ -254,10 +254,13 @@ fn animated_mime_sniffs_gif_animated_webp_and_apng_only() {
     let still_png = crate::test_fixtures::encode_png_solid(2, 2, [255, 0, 0, 255]);
     assert_eq!(animated_mime(&still_png), None);
 
+    assert_eq!(animated_mime(b"\x00\x00\x00\x14ftypavis\x00\x00\x00\x00avis"), Some("image/avif"));
+    assert_eq!(animated_mime(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifavis"), Some("image/avif"));
+    assert_eq!(animated_mime(b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00avif"), None); // still AVIF
+
     // Non-animated / browser first-frame-only formats must skip ImageDecoder.
     assert_eq!(animated_mime(&[0xff, 0xd8, 0xff, 0xe0]), None); // JPEG
     assert_eq!(animated_mime(b"BM\x00\x00\x00\x00"), None); // BMP
-    assert_eq!(animated_mime(b"\x00\x00\x00\x14ftypavis\x00\x00\x00\x00avis"), None); // AVIF sequence
     assert_eq!(animated_mime(&[0xff, 0x0a, 0x00]), None); // JPEG XL
     assert_eq!(animated_mime(b""), None);
 }

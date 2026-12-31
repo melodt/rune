@@ -16,8 +16,6 @@ use {
     rune_core::color::Color,
     rune_core::tok::{Family, TextStyle},
     rune_core::{HashMap as FxHashMap, HashSet as FxHashSet},
-    std::collections::HashMap,
-    std::hash::Hash,
     std::rc::Rc,
 };
 
@@ -37,6 +35,8 @@ pub(crate) use rune_core::dwrite_com;
 pub mod engine;
 #[cfg(feature = "text-full")]
 mod exports;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+mod external_run;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub use rune_text_fonts as fonts;
@@ -44,7 +44,7 @@ pub use rune_text_fonts as fonts;
 pub(crate) mod fonts_tests;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
-pub mod icon;
+pub use rune_text_raster::icon;
 #[cfg(feature = "text-full")]
 mod layout;
 #[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
@@ -55,20 +55,20 @@ mod measure;
 mod measurer;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
-pub mod outline;
+pub use rune_text_raster::outline;
 #[cfg(feature = "text-full")]
 mod paint_impl;
 #[cfg(feature = "text-full")]
 mod paragraphs;
-#[cfg(feature = "text-full")]
-pub(crate) use rune_svg::path_stroke;
 #[cfg(feature = "text-full")]
 pub(crate) use rune_text_types::positioned;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub mod profile;
 #[cfg(feature = "text-full")]
-mod raster;
+pub(crate) use rune_text_raster::raster;
+#[cfg(all(test, feature = "text-full"))]
+pub(crate) mod raster_tests;
 #[cfg(feature = "text-full")]
 pub mod segmenter;
 #[cfg(feature = "text-full")]
@@ -80,6 +80,14 @@ mod whitespace;
 
 #[cfg(feature = "text-full")]
 pub use exports::*;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalFont;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalGlyph;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use rune_text_types::unicode;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalGlyphRun;
 #[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;
 
@@ -101,7 +109,7 @@ pub use system_text::rasterize_alpha_mask;
 #[cfg(feature = "text-full")]
 use {
     atlas::{
-        AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, IconKey, Rasterized,
+        COLOR_GLYPH_BUDGET,
         glyph_emit::{self, Face},
     },
     fonts::{
@@ -120,13 +128,12 @@ use {
         rich::mono_tab_stops,
         span::{self, HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index},
     },
-    raster::{macos, windows},
 };
 #[cfg(all(feature = "text-full", target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 use fonts::platform_face;
 #[cfg(all(test, feature = "text-full"))]
 use {
-    atlas::MAX_STEADY_PAGES,
+    atlas::{AtlasGlyph, ColorGlyph, GlyphKey, IconKey, MAX_STEADY_PAGES},
     fonts::fallback::{self, Route},
     fonts::locale::FallbackKey,
     fonts::system_fonts::{CJK_FONT_FILES, system_font_files},
@@ -168,6 +175,8 @@ pub struct TextSystem {
     tabular: layout::tabular::TabularCache,
     /// Zero-`Weak` 2-slot cache for incremental single-paragraph shaping and line breaking.
     incremental_edit: layout::shape::incremental::IncrementalEditCache,
+    /// Zero-`Weak` 2-slot cache for incremental tail-shaping of streamed styled paragraphs.
+    stream_append: layout::shape::append::StreamAppendCache,
     runs: Cache<Rc<RunLayout>>,
     generation: u32,
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
@@ -192,16 +201,24 @@ pub struct TextSystem {
     /// Reused across lines and frames when mapping glyphs back to cluster start bytes.
     cluster_scratch: Vec<u32>,
     coords_scratch: Vec<i16>,
+    /// Reusable SLRU candidate buffers for layout/elision/run eviction passes.
+    slru_scratch: layout::cache::SlruScratch,
     /// The mode glyphs draw in: `requested`'s, or its grayscale twin while subpixel
     /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
+    /// Bounded cache of saved inline glyph-mask slots across adjacent live-zoom raster scales.
+    zoom_masks: atlas::glyph_emit::ZoomMaskCache,
     /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.
     frame_counter: u16,
+    /// Last observed process-wide `set_unicode_line_breaks` value for cache invalidation.
+    last_unicode_line_breaks: bool,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).
     measurer: Option<Rc<dyn TextMeasurer>>,
+    /// Memoized 64-bit fingerprint of per-instance shaping config (`measure::cache::measure_config_hash`).
+    pub(crate) measure_config: std::cell::Cell<Option<measure::cache::CachedMeasureConfig>>,
 }
 
 #[cfg(feature = "text-full")]
@@ -213,7 +230,7 @@ pub(crate) use rune_core::hash_usable_cap;
 pub(crate) fn install_text_type_hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        rune_text_types::raster::register_dual_source_hook(rune_paint::atlas::dual_source_state);
+        raster::support::install_raster_type_hooks();
         rune_text_types::segmenter::register_words_hook(segmenter::words);
     });
 }

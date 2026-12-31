@@ -68,6 +68,22 @@ impl CpuReason {
     pub(crate) const fn allows_webgl_restore(self) -> bool {
         !self.awaits_initial_gpu()
     }
+
+    /// Settled window-scoped [`crate::RenderTier`] for a page drawing on `CpuCanvas` for this
+    /// reason: `None` while awaiting initial GPU startup (`PendingGpu`) or bounded WebGPU
+    /// device-loss recovery (`WebGpuRecovering`), matching `rune-host`, and
+    /// `Some(RenderTier::SoftwareCpu)` once settled on the CPU canvas.
+    pub(crate) const fn render_tier(self) -> Option<crate::RenderTier> {
+        match self {
+            Self::PendingGpu | Self::WebGpuRecovering => None,
+            Self::CpuOnly
+            | Self::InitFailed
+            | Self::ShaderFailed
+            | Self::HandoverTimedOut
+            | Self::WebGlLost
+            | Self::WebGpuExhausted => Some(crate::RenderTier::SoftwareCpu),
+        }
+    }
 }
 
 /// Payload-free mirror of `platform::web::gpu::Draw`, carrying [`CpuReason`] when drawing on
@@ -182,6 +198,28 @@ impl WebDrawMode {
     /// Whether bounded WebGPU recovery may probe or install a replacement device in this state.
     pub(crate) const fn can_recover_webgpu(self) -> bool {
         matches!(self, Self::Cpu(_) | Self::ContextLost)
+    }
+
+    /// Whether a full-window canvas in this draw mode may scale its backing store with browser
+    /// pinch-zoom. Excludes temporary startup (`CpuReason::PendingGpu`) and transient recovery or
+    /// hand-over states so Wasm linear memory stays bounded until the renderer settles.
+    pub(crate) const fn allows_pinch_zoom(self) -> bool {
+        match self {
+            Self::Gpu => true,
+            Self::Cpu(reason) => reason.render_tier().is_some(),
+            Self::HandingOver | Self::ContextLost | Self::TerminalFailed | Self::Moving => false,
+        }
+    }
+
+    /// Maximum `(dpr, pixel_area)` allowed when scaling a backing store for browser pinch-zoom.
+    pub(crate) const fn pinch_limits(self) -> (f32, u64) {
+        match self {
+            Self::Cpu(_) => (
+                super::cpu_canvas::CPU_PERMANENT_MAX_DPR,
+                super::cpu_canvas::CPU_PERMANENT_HARD_MAX_PIXELS,
+            ),
+            _ => (f32::INFINITY, super::viewport_keyboard::MAX_PINCH_SURFACE_PIXELS),
+        }
     }
 
     /// Whether `Browser::gpu_came` may accept a resolved GPU device in this draw state.

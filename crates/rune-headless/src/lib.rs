@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_bar;
 pub mod color_picker;
 mod combobox;
 mod controls;
@@ -21,18 +22,23 @@ pub mod diff;
 mod disclosure;
 mod dismiss;
 pub mod dock;
+pub mod drawer;
 mod floating;
 pub mod grip;
+pub mod hover_gate;
 pub mod list_nav;
 pub mod listbox;
 pub mod markdown;
+pub mod menu;
 pub mod menu_aim;
 pub mod navigation_stack;
 #[cfg(feature = "node-graph")]
 pub mod node_graph;
 pub mod number_field;
+pub mod number_pad;
 mod overlay;
 mod popover;
+pub mod pull_to_refresh;
 mod radio;
 mod roving;
 pub mod scroll_bar;
@@ -54,6 +60,17 @@ mod tooltip;
 pub mod tree;
 pub mod zoom_pan;
 
+pub use app_bar::AppBarConfig;
+pub use app_bar::AppBarEffect;
+pub use app_bar::AppBarEvent;
+pub use app_bar::AppBarMode;
+pub use app_bar::AppBarState;
+pub use app_bar::DEFAULT_APP_BAR_HEIGHT;
+pub use app_bar::DEFAULT_HIDE_THRESHOLD;
+pub use app_bar::DEFAULT_SHOW_THRESHOLD;
+pub use app_bar::DEFAULT_SNAP_THRESHOLD;
+pub use app_bar::attach_app_bar_header;
+pub use app_bar::attach_app_bar_scroll;
 pub use color_picker::ColorFormat;
 pub use color_picker::ColorOutcome;
 pub use color_picker::ColorPicker;
@@ -132,7 +149,7 @@ pub use diff::aria_diff_file;
 pub use diff::aria_diff_line;
 pub use diff::aria_diff_region;
 pub use diff::pair_lines;
-pub use diff::word_diff;
+pub use diff::{word_diff, word_diff_ranges};
 pub use disclosure::Disclosure;
 pub use disclosure::DisclosureEffect;
 pub use disclosure::DisclosureEvent;
@@ -163,6 +180,7 @@ pub use dock::DockNode;
 pub use dock::DockOutcome;
 pub use dock::DockPath;
 pub use dock::DockZoneConfig;
+pub use dock::MAX_DOCK_DEPTH;
 pub use dock::clamp_dock_ratio;
 pub use dock::hit_test_leaf;
 pub use dock::hit_test_outer_edge;
@@ -172,10 +190,10 @@ pub use floating::DEFAULT_MARGIN;
 pub use floating::FloatingPlacement;
 pub use floating::FloatingRect;
 pub use grip::Grip;
+pub use hover_gate::HoverGate;
 pub use listbox::Listbox;
 pub use listbox::ListboxItem;
 pub use listbox::ListboxItemState;
-pub use listbox::Menu;
 pub use listbox::MenuItem;
 pub use listbox::aria_listbox;
 pub use listbox::aria_option;
@@ -206,6 +224,17 @@ pub use markdown::aria_markdown_heading;
 pub use markdown::aria_markdown_task;
 pub use markdown::find_source_ranges;
 pub use markdown::markdown_highlight_key;
+pub use menu::Menu;
+pub use menu::MenuEntry;
+pub use menu::MenuEvent;
+pub use menu::MenuPhase;
+pub use menu::MenuState;
+pub use menu::SubmenuKeyAction;
+pub use menu::context_menu;
+pub use menu::decode_submenu_key;
+pub use menu::is_submenu_close_key;
+pub use menu::is_submenu_open_key;
+pub use menu::submenu_arrows;
 pub use menu_aim::AimMoveIntent;
 pub use menu_aim::MenuAimConfig;
 pub use menu_aim::MenuAimTracker;
@@ -235,16 +264,18 @@ pub use node_graph::{
     DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PARALLEL_EDGE_SPACING,
     DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN,
     DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx, EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter,
-    EdgeRouting, EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId,
-    GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph,
-    NodeGraphChange, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook,
-    NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint,
-    PortRenderCtx, PortShape, PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot,
-    connection_count, cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with,
-    distance_to_edge, distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key,
-    edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint,
-    port_el_key, port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points,
-    step_phase, validate_connection, validate_connection_with_self_loops, would_create_cycle,
+    EdgeRouting, EdgeStroke, EdgeStyle, ErasedNodeGraph, GraphEdge, GraphEdgeId, GraphNode,
+    GraphNodeId, GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace,
+    MarqueeAction, NodeGraph, NodeGraphChange, NodeGraphChangeHandler, NodeGraphConnectionValidator,
+    NodeGraphEdgeLabelPressHandler, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction,
+    NodeGraphLabel, NodeGraphLabelsFn, NodeGraphLook, NodeGraphNodeActivateHandler, NodeGraphPhase, NodeGraphReparentValidator,
+    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
+    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
+    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
+    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
+    edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint, port_el_key,
+    port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase,
+    validate_connection, validate_connection_with_self_loops, would_create_cycle,
 };
 pub use number_field::CodecCommitOutcome;
 pub use number_field::CodecDraft;
@@ -258,6 +289,7 @@ pub use number_field::DraftEffect;
 pub use number_field::DraftEvent;
 pub use number_field::DraftState;
 pub use number_field::FixedDecimalCodec;
+pub use number_field::FixedDecimalError;
 pub use number_field::Int64Codec;
 pub use number_field::NumberField;
 pub use number_field::NumberFieldCodec;
@@ -275,6 +307,28 @@ pub use number_field::ScrubEvent;
 pub use number_field::ScrubPhase;
 pub use number_field::ScrubState;
 pub use number_field::Uint64Codec;
+pub use number_pad::BackspaceHold;
+pub use number_pad::DEFAULT_CLEAR_DELAY;
+pub use number_pad::DEFAULT_REPEAT_DELAY;
+pub use number_pad::DEFAULT_REPEAT_INTERVAL;
+pub use number_pad::DatePadBuffer;
+pub use number_pad::DateTimePadBuffer;
+pub use number_pad::NumberPadEffect;
+pub use number_pad::NumberPadEvent;
+pub use number_pad::NumberPadHoldConfig;
+pub use number_pad::NumberPadPhase;
+pub use number_pad::NumberPadState;
+pub use number_pad::NumericEntryConfig;
+pub use number_pad::PadEntryOutcome;
+pub use number_pad::PadKey;
+pub use number_pad::StringEditOutcome;
+pub use number_pad::TimePadBuffer;
+pub use number_pad::apply_pad_key_to_string;
+pub use number_pad::date_disabled_digits;
+pub use number_pad::date_time_disabled_digits;
+pub use number_pad::key_event_to_pad_key;
+pub use number_pad::pad_key_to_key_event;
+pub use number_pad::time_disabled_digits;
 pub use overlay::Modal;
 pub use overlay::Placement;
 pub use overlay::anchor_trigger;
@@ -288,6 +342,15 @@ pub use overlay::scrim_key;
 pub use overlay::scrim_tx;
 pub use overlay::trigger_key;
 pub use popover::Popover;
+pub use pull_to_refresh::DEFAULT_PULL_THRESHOLD;
+pub use pull_to_refresh::DEFAULT_REFRESH_ACTION_ID;
+pub use pull_to_refresh::DEFAULT_REFRESH_ACTION_LABEL;
+pub use pull_to_refresh::PullToRefreshConfig;
+pub use pull_to_refresh::PullToRefreshEffect;
+pub use pull_to_refresh::PullToRefreshEvent;
+pub use pull_to_refresh::PullToRefreshPhase;
+pub use pull_to_refresh::PullToRefreshState;
+pub use pull_to_refresh::attach_pull_to_refresh;
 pub use radio::RadioGroup;
 pub use radio::RadioItem;
 pub use radio::RadioItemState;
@@ -298,6 +361,7 @@ pub use roving::RovingOutcome;
 pub use rune::A11yAuditOptions;
 pub use rune::A11yAuditRule;
 pub use rune::A11yIssue;
+pub use rune::A11ySourceLocation;
 pub use scroll_bar::ScrollBarAria;
 pub use scroll_bar::ThumbGeometry;
 pub use scroll_bar::TrackPressAction;
@@ -315,6 +379,12 @@ pub use select::SelectPhase;
 pub use select::SelectState;
 pub use select::select_option_key;
 pub use select::step_select_option;
+pub use drawer::{
+    DEFAULT_DRAWER_EDGE_WIDTH, DEFAULT_DRAWER_FRACTION, DEFAULT_DRAWER_MAX_FRACTION,
+    DEFAULT_DRAWER_MIN_FLICK_DISTANCE, DEFAULT_DRAWER_VELOCITY, DEFAULT_DRAWER_WIDTH,
+    DrawerConfig, DrawerEffect, DrawerEvent, DrawerPhase, DrawerState, drawer_edge_strip_key,
+    drawer_key, drawer_layer_key,
+};
 pub use sheet::DEFAULT_DESKTOP_BREAKPOINT;
 pub use sheet::DEFAULT_DISMISS_FRACTION;
 pub use sheet::DEFAULT_DISMISS_VELOCITY;
@@ -348,6 +418,9 @@ pub use slider::RangeSliderChangeHandler;
 pub use slider::RangeSliderSpec;
 pub use slider::Slider;
 pub use slider::SliderChangeHandler;
+pub use slider::SliderChangeHandler64;
+pub use slider::SliderChangePhase;
+pub use slider::SliderChangePhaseHandler;
 pub use slider::SliderSpec;
 pub use sortable::AutoScrollConfig;
 pub use sortable::AutoScrollStep;
@@ -398,6 +471,7 @@ pub use split_drag::clamp_ratio;
 pub use split_drag::clamp_value;
 pub use split_drag::is_primary_click;
 pub use split_drag::ratio_bounds;
+pub use split_drag::snap_value;
 pub use split_drag::step as step_split_drag;
 pub use split_drag::step_key as step_split_key;
 pub use swipe_row::DEFAULT_ACTION_WIDTH;
@@ -421,15 +495,27 @@ pub use tab_strip::aria_tab;
 pub use tab_strip::aria_tab_list;
 pub use tab_strip::next_active_after_close;
 pub use tab_strip::TAB_DRAG_SLOP;
+pub use tab_strip::TabClosePlacement;
 pub use tab_strip::TabDragCommit;
+pub use tab_strip::TabDragOptions;
+pub use tab_strip::TabDragOutcome;
 pub use tab_strip::TabDragPhase;
 pub use tab_strip::TabDragState;
+pub use tab_strip::TabDropOnto;
+pub use tab_strip::TabDropOntoHandler;
 pub use tab_strip::TabReorderHandler;
 pub use tab_strip::TabStrip;
 pub use tab_strip::TabStripItem;
+pub use tab_strip::TabStripItemMeta;
 pub use tab_strip::TabStripItemState;
+pub use tab_strip::TabTearMove;
+pub use tab_strip::TabTearMoveHandler;
+pub use tab_strip::TabTearOut;
+pub use tab_strip::TabTearOutHandler;
+pub use tab_strip::TearOutSpec;
 pub use tab_strip::aria_tab_close;
 pub use tab_strip::next_active_after_close_id;
+pub use tab_strip::resolve_drop_onto_slot;
 pub use tab_strip::tab_partition_for_groups;
 pub use tab_strip::tab_strip_drag_auto_scroll;
 pub use table::CellCoord;
@@ -503,7 +589,7 @@ pub use tooltip::TooltipPhase;
 pub use tooltip::TooltipState;
 pub use tooltip::hover_card_key;
 pub use tooltip::tooltip_key;
-pub use tree::TreeItemAria;
+pub use tree::{TreeItemAria, TreeItemAriaExt, aria_tree_item_extra};
 pub use tree::TreeKey;
 pub use tree::TreeNavAction;
 pub use tree::TreeNodeState;

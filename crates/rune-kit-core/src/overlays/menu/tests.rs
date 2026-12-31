@@ -290,6 +290,147 @@ fn narrow_clamped_menu_keeps_shortcuts_aligned_when_labels_truncate() {
 }
 
 #[test]
+fn context_menu_shortcut_aligns_flush_when_submenu_has_no_shortcut() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let colours = vec![MenuEntry::item(MenuItem::new("Yellow"))];
+        let body = context_menu("ctx-align", el().size(200.0, 40.0), Some(PointerPress { x: 160.0, y: 20.0 }))
+            .item(MenuItem::new("Add note").key("add-note"))
+            .item(MenuItem::new("Colour").key("colour").submenu(colours, false))
+            .item(MenuItem::new("Remove strike-through").key("remove").shortcut("⌫"))
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(body), layer)
+    }
+
+    let rt = settled((), view, (640.0, 480.0));
+    let row = find_key(&rt, "remove").rect;
+    let expected_right = row[0] + row[2] - 6.0; // Compact row: pr(6), no trailing slot reserved.
+    let right = shortcut_right(&rt, "remove");
+    assert!((right - expected_right).abs() < 0.01, "shortcut ended at x={right}, expected {expected_right}");
+    let chevron = find_under(&rt, "colour", "chevron").unwrap().rect;
+    assert!((right - (chevron[0] + chevron[2])).abs() < 0.01, "shortcut must align with lone submenu chevron");
+    assert!(find_under(&rt, "remove", "trailing-slot").is_none());
+    assert!(find_under(&rt, "add-note", "trailing-slot").is_none());
+}
+
+#[test]
+fn standard_menu_aligns_shortcuts_flush_with_lone_accessories() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let sub = vec![MenuEntry::item(MenuItem::new("PDF"))];
+        let std_menu = Menu::new("std-flush")
+            .standard()
+            .trigger(text("File"))
+            .item(MenuItem::new("Open...").key("open").shortcut("Ctrl+O"))
+            .item(MenuItem::new("Open recent").key("recent").submenu(sub, false))
+            .item(MenuItem::new("Show grid").key("grid").checked(true))
+            .item(MenuItem::new("Close tab").key("close").shortcut("Ctrl+W"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(std_menu), layer)
+    }
+
+    let rt = settled((), view, (640.0, 480.0));
+    let open_row = find_key(&rt, "open").rect;
+    let std_expected = open_row[0] + open_row[2] - 8.0; // Standard row: px(8), no trailing slot reserved.
+    for key in ["open", "close"] {
+        assert!(find_under(&rt, key, "trailing-slot").is_none());
+        let right = shortcut_right(&rt, key);
+        assert!((right - std_expected).abs() < 0.01, "standard shortcut in `{key}` ended at x={right}, expected {std_expected}");
+    }
+    let chevron = find_under(&rt, "recent", "chevron").unwrap().rect;
+    let ind = find_under(&rt, "grid", "indicator").unwrap().rect;
+    assert!((chevron[0] + chevron[2] - std_expected).abs() < 0.01);
+    assert!((ind[0] + ind[2] - std_expected).abs() < 0.01);
+}
+
+#[test]
+fn rtl_menu_aligns_shortcut_flush_with_lone_submenu_chevron() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let colours = vec![MenuEntry::item(MenuItem::new("Yellow"))];
+        let rtl_menu = Menu::new("rtl-flush")
+            .trigger(text("Edit"))
+            .item(MenuItem::new("Add note").key("rtl-note"))
+            .item(MenuItem::new("Colour").key("rtl-colour").submenu(colours, false))
+            .item(MenuItem::new("Remove strike-through").key("rtl-remove").shortcut("⌫"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(rtl_menu), layer).dir(Direction::Rtl)
+    }
+
+    let rt = settled((), view, (640.0, 480.0));
+    let rtl_remove = shortcut_left(&rt, "rtl-remove");
+    let rtl_chevron = find_under(&rt, "rtl-colour", "chevron").unwrap().rect[0];
+    assert!((rtl_remove - rtl_chevron).abs() < 0.01, "RTL shortcut left ({rtl_remove}) must align with chevron ({rtl_chevron})");
+    assert!(find_under(&rt, "rtl-remove", "trailing-slot").is_none());
+}
+
+#[test]
+fn dual_accessory_without_shortcut_keeps_checks_aligned_and_plain_shortcuts_flush() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let sub = || vec![MenuEntry::item(MenuItem::new("Option"))];
+        let flush = Menu::new("dual-flush")
+            .trigger(text("Dual Flush"))
+            .item(MenuItem::new("Both").key("df-both").checked(true).submenu(sub(), false))
+            .item(MenuItem::new("Checked").key("df-checked").checked(true))
+            .item(MenuItem::new("Plain").key("df-plain").shortcut("Ctrl+P"))
+            .open(true)
+            .build(&k, &mut layer);
+        let aligned = Menu::new("dual-aligned")
+            .trigger(text("Dual Aligned"))
+            .item(MenuItem::new("Both").key("da-both").checked(true).submenu(sub(), false))
+            .item(MenuItem::new("Checked").key("da-checked").checked(true).shortcut("Ctrl+2"))
+            .item(MenuItem::new("Plain").key("da-plain").shortcut("Ctrl+4"))
+            .open(true)
+            .build(&k, &mut layer);
+        let sub_meta = Menu::new("dual-sub-meta")
+            .trigger(text("Dual Sub Meta"))
+            .item(MenuItem::new("Both").key("ds-both").checked(true).submenu(sub(), false))
+            .item(MenuItem::new("Checked").key("ds-checked").checked(true))
+            .item(MenuItem::new("Sub").key("ds-sub").shortcut("Ctrl+3").submenu(sub(), false))
+            .item(MenuItem::new("Plain").key("ds-plain").shortcut("Ctrl+4"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(flush).child(el().mt(160.0).child(aligned)).child(el().mt(160.0).child(sub_meta)), layer)
+    }
+
+    let rt = settled((), view, (720.0, 720.0));
+    // (dual=true, meta_check=false, meta_sub=false) -> trailing_slots=0, checkmarks aligned.
+    let df_row = find_key(&rt, "df-plain").rect;
+    assert!((shortcut_right(&rt, "df-plain") - (df_row[0] + df_row[2] - 6.0)).abs() < 0.01);
+    assert!(find_under(&rt, "df-plain", "trailing-slot").is_none());
+    assert!(find_under(&rt, "df-plain", "chevron-slot").is_none());
+    assert!((find_under(&rt, "df-both", "indicator").unwrap().rect[0] - find_under(&rt, "df-checked", "indicator").unwrap().rect[0]).abs() < 0.01);
+
+    // (dual=true, meta_check=true, meta_sub=false) -> trailing_slots=2, checkmarks + shortcuts aligned.
+    let da_row = find_key(&rt, "da-plain").rect;
+    let da_expected = da_row[0] + da_row[2] - 54.0;
+    assert!((shortcut_right(&rt, "da-checked") - da_expected).abs() < 0.01);
+    assert!((shortcut_right(&rt, "da-plain") - da_expected).abs() < 0.01);
+    assert!((find_under(&rt, "da-both", "indicator").unwrap().rect[0] - find_under(&rt, "da-checked", "indicator").unwrap().rect[0]).abs() < 0.01);
+
+    // (dual=true, meta_check=false, meta_sub=true) -> trailing_slots=1, checkmarks + chevrons + shortcuts aligned.
+    let ds_row = find_key(&rt, "ds-plain").rect;
+    let ds_expected = ds_row[0] + ds_row[2] - 30.0;
+    assert!((shortcut_right(&rt, "ds-sub") - ds_expected).abs() < 0.01);
+    assert!((shortcut_right(&rt, "ds-plain") - ds_expected).abs() < 0.01);
+    assert!(find_under(&rt, "ds-plain", "trailing-slot").is_some());
+    assert!(find_under(&rt, "ds-plain", "indicator-slot").is_none());
+    assert!(find_under(&rt, "ds-checked", "chevron-slot").is_some());
+    assert!((find_under(&rt, "ds-both", "indicator").unwrap().rect[0] - find_under(&rt, "ds-checked", "indicator").unwrap().rect[0]).abs() < 0.01);
+    let ds_both_chev = find_under(&rt, "ds-both", "chevron").unwrap().rect;
+    let ds_sub_chev = find_under(&rt, "ds-sub", "chevron").unwrap().rect;
+    assert!((ds_both_chev[0] + ds_both_chev[2] - (ds_row[0] + ds_row[2] - 6.0)).abs() < 0.01);
+    assert!((ds_sub_chev[0] - ds_both_chev[0]).abs() < 0.01);
+}
+
+#[test]
 fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus() {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -742,4 +883,114 @@ fn boundary_keeps_open_menu_inside_keyed_area_and_empty_clears_it() {
     // A missing boundary key falls back to full-window placement.
     let missing = menu_rect(State { boundary: Some("no-such-area"), clear_after: false, split: false });
     assert_eq!(missing, unbounded, "missing boundary key should fall back to window clamping");
+}
+
+#[test]
+fn menu_exposes_separators_and_groups_labeled_items() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Menu::new("m")
+            .trigger(text("Open"))
+            .item(MenuItem::new("Cut").key("cut"))
+            .separator()
+            .group_label("Share")
+            .item(MenuItem::new("Copy").key("copy"))
+            .item(MenuItem::new("Email").key("email"))
+            .separator()
+            .group_label("Danger")
+            .item(MenuItem::new("Delete").key("delete"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    fn find<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+        if v.get("key").and_then(|k| k.as_str()) == Some(key) { return Some(v); }
+        v.get("children")?.as_array()?.iter().find_map(|c| find(c, key))
+    }
+    let rt = settled((), view, (320.0, 320.0));
+    assert_eq!(find_key(&rt, "sep1").role, "separator");
+    assert_eq!(find_key(&rt, "sep5").role, "separator");
+    let lbl = find_key(&rt, "label2").rect;
+    let copy = find_key(&rt, "copy").rect;
+    assert!((copy[1] - (lbl[1] + lbl[3])).abs() < 0.5, "grouping preserves exact vertical layout");
+
+    let tree = rt.accessibility_json();
+    assert_eq!(find(&tree, "sep1").expect("sep1")["role"], "splitter");
+    assert_eq!(find(&tree, "sep5").expect("sep5")["role"], "splitter");
+    assert!(find(&tree, "label2").is_none(), "group label row is hidden from a11y tree");
+    assert!(find(&tree, "label6").is_none(), "group label row is hidden from a11y tree");
+    let share = find(&tree, "group2").expect("group2");
+    assert_eq!((share["role"].as_str(), share["name"].as_str()), (Some("group"), Some("Share")));
+    assert!(find(share, "copy").is_some() && find(share, "email").is_some());
+    let danger = find(&tree, "group6").expect("group6");
+    assert_eq!((danger["role"].as_str(), danger["name"].as_str()), (Some("group"), Some("Danger")));
+    assert!(find(danger, "delete").is_some());
+    let rows = find(&tree, "rows").expect("rows");
+    assert!(rows["children"].as_array().unwrap().iter().all(|c| c["role"] != "label"));
+}
+
+#[test]
+fn menu_omits_empty_accessible_groups_and_keeps_hidden_labels() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Menu::new("m")
+            .trigger(text("Open"))
+            .group_label("EmptyBeforeLabel")
+            .group_label("Populated")
+            .item(MenuItem::new("Copy").key("copy"))
+            .group_label("EmptyBeforeSep")
+            .separator()
+            .group_label("EmptyBeforeCustom")
+            .custom(text("Syncing").key("custom-row").h(20.0))
+            .item(MenuItem::new("AfterCustom").key("after-custom"))
+            .group_label("TrailingEmpty")
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    fn find<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+        if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+            return Some(v);
+        }
+        v.get("children")?.as_array()?.iter().find_map(|c| find(c, key))
+    }
+    let rt = settled((), view, (320.0, 480.0));
+    let els = rt.elements();
+    for empty in ["group0", "group3", "group5", "group8"] {
+        assert!(els.iter().all(|e| e.key.as_deref() != Some(empty)), "unexpected {empty}");
+    }
+    let ys: Vec<f32> = [
+        "label0",
+        "label1",
+        "copy",
+        "label3",
+        "sep4",
+        "label5",
+        "custom-row",
+        "after-custom",
+        "label8",
+    ]
+    .into_iter()
+    .map(|k| find_key(&rt, k).rect[1])
+    .collect();
+    assert!(ys.windows(2).all(|w| w[0] < w[1]), "visual row order preserved: {ys:?}");
+
+    let tree = rt.accessibility_json();
+    for key in ["label0", "label1", "label3", "label5", "label8"] {
+        assert!(find_key(&rt, key).rect[3] > 0.0, "visual {key} row stays mounted");
+        assert!(find(&tree, key).is_none(), "{key} stays hidden from a11y tree");
+    }
+    let rows = find(&tree, "rows").expect("rows");
+    let child_keys: Vec<_> =
+        rows["children"].as_array().unwrap().iter().map(|c| c["key"].as_str()).collect();
+    assert_eq!(child_keys, [Some("group1"), Some("sep4"), Some("custom-row"), Some("after-custom")]);
+    let group1 = find(&tree, "group1").expect("group1");
+    assert_eq!(
+        (group1["role"].as_str(), group1["name"].as_str()),
+        (Some("group"), Some("Populated")),
+    );
+    assert_eq!(group1["children"].as_array().unwrap().len(), 1);
+    assert!(find(group1, "copy").is_some());
 }

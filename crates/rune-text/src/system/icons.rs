@@ -479,17 +479,12 @@ impl TextSystem {
         stroke_scale: f32,
     ) -> Option<GlyphQuad> {
         self.raster
-            .icon_quad_sized_scaled_source(&mut self.atlas, icon, sized, origin, facing, stroke_scale, None)
+            .icon_quad_sized_scaled_source(&mut self.atlas, icon, sized, origin, facing, stroke_scale)
     }
 
     #[doc(hidden)]
     pub fn icon_quad_coverage_bands(&mut self, icon: &IconSource, sized: (u32, f32), origin: [f32; 2],
                            stroke_scale: f32, offset: [f32; 2]) -> Option<GlyphQuad> {
-        // Match the centering grid's 1/64 px precision before quantizing the raster offset.
-        let offset = offset.map(|v| (64.0 * v).round() / 64.0);
-        let phase = offset.iter().all(|v| v.abs() <= 0.5)
-            .then(|| offset.map(|v| (4.0 * v).round() as i8));
-        self.raster.icon_quad_sized_scaled_source(&mut self.atlas, icon, sized, origin,
-            Facing::Upright, stroke_scale, phase)
+        self.raster.icon_quad_coverage_bands(&mut self.atlas, icon, sized, origin, stroke_scale, offset)
     }
 }

@@ -2,8 +2,9 @@
 //! panning ([`NodeGraphState::reveal_rect`], [`NodeGraphState::reveal_node`]), and shared key
 //! dispatch for [`NodeGraph`](super::NodeGraph).
 
-use rune::{KeyEvent, LiveRegion, Tx};
+use rune::{KeyEvent, LiveRegion, StateAccess, Tx};
 
+use super::labels::NodeGraphLabel;
 use super::machine::{NodeGraphKeyAction, NodeGraphPhase, decode_node_graph_key_with};
 use super::ports::node_el_key;
 use super::state::NodeGraphState;
@@ -175,10 +176,10 @@ impl NodeGraphState {
     }
 }
 
-impl<S: 'static> SharedCtx<S> {
-    fn focus_and_select_node(&self, state: &mut S, next: GraphNodeId, tx: &mut Tx) {
+impl SharedCtx {
+    fn focus_and_select_node(&self, state: &mut StateAccess<'_>, next: GraphNodeId, tx: &mut Tx) {
         let (ch, title) = {
-            let graph = (self.lens)(state);
+            let graph = (self.lens)(state.reborrow());
             let changed = graph.select_node(&next, false);
             let ch = changed.then(|| graph.selection_change());
             if self.follow_focus {
@@ -189,7 +190,10 @@ impl<S: 'static> SharedCtx<S> {
         };
         tx.focus(node_el_key(&self.graph_key, &next), true);
         if !title.is_empty() {
-            tx.announce(format!("Node {title}"), LiveRegion::Polite);
+            tx.announce(
+                self.label_text(NodeGraphLabel::AnnounceNodeFocused { title: &title }),
+                LiveRegion::Polite,
+            );
         }
         if let Some(ch) = ch {
             self.emit(state, vec![ch], tx);
@@ -198,7 +202,7 @@ impl<S: 'static> SharedCtx<S> {
 
     pub(super) fn handle_key(
         &self,
-        state: &mut S,
+        state: &mut StateAccess<'_>,
         target: KeyTarget<'_>,
         ev: &KeyEvent,
         tx: &mut Tx,
@@ -212,43 +216,63 @@ impl<S: 'static> SharedCtx<S> {
         };
         match action {
             NodeGraphKeyAction::Zoom(ZoomPanKeyAction::ZoomIn) => {
-                let graph = (self.lens)(state);
+                let graph = (self.lens)(state.reborrow());
                 graph.camera_mut().zoom_by(ZOOM_STEP, tx);
                 graph.sync_live_shapes();
                 true
             }
             NodeGraphKeyAction::Zoom(ZoomPanKeyAction::ZoomOut) => {
-                let graph = (self.lens)(state);
+                let graph = (self.lens)(state.reborrow());
                 graph.camera_mut().zoom_by(1.0 / ZOOM_STEP, tx);
                 graph.sync_live_shapes();
                 true
             }
             NodeGraphKeyAction::Zoom(ZoomPanKeyAction::Fit) => {
-                (self.lens)(state).fit_graph(tx);
+                (self.lens)(state.reborrow()).fit_graph(tx);
                 true
             }
             NodeGraphKeyAction::Escape => {
-                let graph = (self.lens)(state);
-                if !matches!(graph.phase(), NodeGraphPhase::Idle) {
-                    let changes = graph.cancel_interaction(tx);
-                    tx.announce("Cancelled graph interaction", LiveRegion::Polite);
+                let result = {
+                    let graph = (self.lens)(state.reborrow());
+                    if !matches!(graph.phase(), NodeGraphPhase::Idle) {
+                        let changes = graph.cancel_interaction(tx);
+                        graph.set_box_zoom_mode(false);
+                        Some((changes, NodeGraphLabel::AnnounceInteractionCancelled))
+                    } else if graph.box_zoom_mode() {
+                        graph.set_box_zoom_mode(false);
+                        Some((Vec::new(), NodeGraphLabel::AnnounceBoxZoomExited))
+                    } else if graph.clear_selection() {
+                        Some((
+                            vec![graph.selection_change()],
+                            NodeGraphLabel::AnnounceSelectionCleared,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((changes, msg)) = result {
+                    tx.announce(self.label_text(msg), LiveRegion::Polite);
                     self.emit(state, changes, tx);
-                    true
-                } else if graph.clear_selection() {
-                    let ch = graph.selection_change();
-                    tx.announce("Cleared selection", LiveRegion::Polite);
-                    self.emit(state, vec![ch], tx);
                     true
                 } else {
                     false
                 }
             }
             NodeGraphKeyAction::SelectAll => {
-                let graph = (self.lens)(state);
-                if graph.select_all() {
-                    let count = graph.selected_nodes().len() + graph.selected_edges().len();
-                    let ch = graph.selection_change();
-                    tx.announce(format!("Selected {count} items"), LiveRegion::Polite);
+                let selected = {
+                    let graph = (self.lens)(state.reborrow());
+                    if graph.select_all() {
+                        let count = graph.selected_nodes().len() + graph.selected_edges().len();
+                        Some((count, graph.selection_change()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((count, ch)) = selected {
+                    tx.announce(
+                        self.label_text(NodeGraphLabel::AnnounceSelectedCount { count }),
+                        LiveRegion::Polite,
+                    );
                     self.emit(state, vec![ch], tx);
                 }
                 true
@@ -259,7 +283,7 @@ impl<S: 'static> SharedCtx<S> {
                 }
                 let changes = match target {
                     KeyTarget::Edge(edge_id) => {
-                        let graph = (self.lens)(state);
+                        let graph = (self.lens)(state.reborrow());
                         if graph.is_edge_selected(edge_id) {
                             let removed = graph.remove_edges(&[edge_id.clone()]);
                             if removed.is_empty() {
@@ -282,14 +306,17 @@ impl<S: 'static> SharedCtx<S> {
                         }
                     }
                     KeyTarget::Canvas | KeyTarget::Node(_) | KeyTarget::Port(_) => {
-                        (self.lens)(state).delete_selection()
+                        (self.lens)(state.reborrow()).delete_selection()
                     }
                 };
                 if changes.is_empty() {
                     return matches!(target, KeyTarget::Edge(_));
                 }
                 tx.focus(self.graph_key.clone(), true);
-                tx.announce("Deleted selection", LiveRegion::Polite);
+                tx.announce(
+                    self.label_text(NodeGraphLabel::AnnounceSelectionDeleted),
+                    LiveRegion::Polite,
+                );
                 self.emit(state, changes, tx);
                 true
             }
@@ -303,33 +330,34 @@ impl<S: 'static> SharedCtx<S> {
                 let Some(cb) = &self.on_node_activate else {
                     return false;
                 };
-                if !matches!((self.lens)(state).phase(), NodeGraphPhase::Idle) {
+                if !matches!((self.lens)(state.reborrow()).phase(), NodeGraphPhase::Idle) {
                     return false;
                 }
-                cb(state, nid.clone(), tx);
+                cb(state.reborrow(), nid.clone(), tx);
                 true
             }
             NodeGraphKeyAction::Nudge { dx, dy, coarse } => {
                 if self.read_only {
                     return false;
                 }
-                let graph = (self.lens)(state);
-                if graph.selected_nodes().is_empty()
-                    && let Some(nid) = focused_node
-                {
-                    graph.select_node(nid, false);
-                }
-                let (base_x, base_y) = match graph.snap_grid_xy() {
-                    Some([sx, sy]) => (
-                        if sx > 0.0 { sx } else { self.nudge_step },
-                        if sy > 0.0 { sy } else { self.nudge_step },
-                    ),
-                    None => (self.nudge_step, self.nudge_step),
-                };
-                let mult = if coarse { COARSE_NUDGE_MULTIPLIER } else { 1.0 };
-                if let Some(change) =
+                let change = {
+                    let graph = (self.lens)(state.reborrow());
+                    if graph.selected_nodes().is_empty()
+                        && let Some(nid) = focused_node
+                    {
+                        graph.select_node(nid, false);
+                    }
+                    let (base_x, base_y) = match graph.snap_grid_xy() {
+                        Some([sx, sy]) => (
+                            if sx > 0.0 { sx } else { self.nudge_step },
+                            if sy > 0.0 { sy } else { self.nudge_step },
+                        ),
+                        None => (self.nudge_step, self.nudge_step),
+                    };
+                    let mult = if coarse { COARSE_NUDGE_MULTIPLIER } else { 1.0 };
                     graph.nudge_selection([dx as f32 * base_x * mult, dy as f32 * base_y * mult])
-                {
+                };
+                if let Some(change) = change {
                     tx.instant();
                     self.emit(state, vec![change], tx);
                     true
@@ -339,7 +367,7 @@ impl<S: 'static> SharedCtx<S> {
             }
             NodeGraphKeyAction::FocusNode { dx, dy } => {
                 let next = {
-                    let graph = (self.lens)(state);
+                    let graph = (self.lens)(state.reborrow());
                     let anchor = focused_node.or_else(|| graph.selected_nodes().iter().next());
                     match anchor {
                         Some(from) => graph.nearest_node_in_direction(from, dx, dy),
@@ -353,7 +381,7 @@ impl<S: 'static> SharedCtx<S> {
             }
             NodeGraphKeyAction::CycleNode { forward } => {
                 let next = {
-                    let graph = (self.lens)(state);
+                    let graph = (self.lens)(state.reborrow());
                     let anchor = focused_node.or_else(|| graph.selected_nodes().iter().next());
                     graph.adjacent_node_id(anchor, forward)
                 };

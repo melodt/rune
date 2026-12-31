@@ -33,8 +33,12 @@ pub(crate) fn runtime_disabled_error() -> ImageError {
     ImageError(RUNTIME_DISABLED_MSG.into())
 }
 
+#[path = "animated/rgba.rs"]
+mod animated_rgba;
+
 pub(crate) mod animated {
     use std::sync::Arc;
+    pub use super::animated_rgba::AnimatedRgba;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     const MIN_RATE: f32 = 0.01;
@@ -331,7 +335,7 @@ pub(crate) mod decode {
         }
 
         #[inline]
-        #[track_caller]
+        #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
         pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
             panic!(
                 "pixel coordinates ({x}, {y}) out of bounds for {}x{} image",
@@ -484,6 +488,7 @@ pub(crate) mod probe {
         Exr,
         Ktx2,
         Heif,
+        Webm,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -517,6 +522,22 @@ pub(crate) mod readback {
         pub gamut: ColorGamut,
     }
 
+    #[derive(Debug)]
+    pub struct FrameRgbaIter {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Iterator for FrameRgbaIter {
+        type Item = FrameRgba;
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+    }
+
+    impl std::iter::FusedIterator for FrameRgbaIter {}
+
     #[doc(hidden)]
     pub enum CopyPixels<'a> {
         Straight {
@@ -534,6 +555,7 @@ pub(crate) mod readback {
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<animated::AnimatedRgba>();
     assert_send_sync::<animated::AnimationControl>();
     assert_send_sync::<atlas::BlockUpload>();
     assert_send_sync::<atlas::DirtyAtlasRect>();
@@ -547,7 +569,10 @@ const _: fn() = || {
     assert_send_sync::<blocks::BlockPageMeta>();
     assert_send_sync::<blocks::Blocks>();
     assert_send_sync::<cache::ImageCache>();
+    assert_send_sync::<cache::ImageSlot>();
     assert_send_sync::<cache::RgbaError>();
+    assert_send_sync::<crate::CropRect>();
+    assert_send_sync::<crate::EncodeFormat>();
     assert_send_sync::<decode::RgbaImage>();
     assert_send_sync::<decode::RgbaPixel>();
     assert_send_sync::<gpu_upload::GpuResidentSlot>();

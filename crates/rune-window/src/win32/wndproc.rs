@@ -21,7 +21,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_USERDATA,
     GetMenu, HTCAPTION, MNC_CLOSE, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_HIDEWINDOW, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CHAR,
+    SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CANCELMODE, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY,
@@ -51,9 +51,9 @@ use super::hooks::{self, RecurseDepthGuard, WindowHooks};
 use super::ime::{ImeContext, handle_ime_composition};
 use super::keyboard::KeyEventBuilder;
 use super::keyboard::layout::LayoutCache;
-use super::pointer::handle_pointer_message;
+use super::pointer::{handle_pointer_message, message_time};
 use super::raw_input;
-use super::state::{ImeState, MouseProperties, WindowAtomics, WindowFlags, WindowState};
+use super::state::{ImeState, MouseProperties, WindowFlags, WindowState};
 use super::window::InitData;
 use super::{
     DEVICE_ID, get_window_long, hiword, hwnd_to_window_id, loword, set_window_long,
@@ -70,7 +70,6 @@ pub(crate) enum ProcResult {
 /// Per-window userdata stored in `GWL_USERDATA` for `RuneWndProc`.
 pub(crate) struct WindowData {
     pub(crate) window_state: Arc<Mutex<WindowState>>,
-    pub(crate) atomics: Arc<WindowAtomics>,
     pub(crate) destroyed: Arc<AtomicBool>,
     pub(crate) event_loop_runner: EventLoopRunnerShared,
     pub(crate) key_event_builder: KeyEventBuilder,
@@ -99,18 +98,20 @@ pub(crate) struct ThreadMsgTargetData {
     pub(crate) recurse_depth: Cell<u32>,
 }
 
+/// Stores `modifiers` on `state` and returns whether `modifiers_state` changed.
+#[inline]
+pub(crate) fn apply_modifiers(state: &mut WindowState, modifiers: ModifiersState) -> bool {
+    if state.modifiers_state == modifiers {
+        return false;
+    }
+    state.modifiers_state = modifiers;
+    true
+}
+
 /// Refreshes and emits `WindowEvent::ModifiersChanged` if the active modifier state changed.
 pub(crate) fn update_modifiers(window: HWND, userdata: &WindowData) {
     let modifiers = LayoutCache::current_mods();
-    let changed = {
-        let mut state = userdata.window_state_lock();
-        if state.modifiers_state != modifiers {
-            state.modifiers_state = modifiers;
-            true
-        } else {
-            false
-        }
-    };
+    let changed = apply_modifiers(&mut userdata.window_state_lock(), modifiers);
     if changed {
         userdata.send_window_event(
             hwnd_to_window_id(window),
@@ -154,8 +155,9 @@ pub(crate) unsafe extern "system" fn public_window_callback(
     let raw_userdata = unsafe { get_window_long(window, GWL_USERDATA) };
     match (raw_userdata, msg) {
         (0, WM_NCCREATE) => {
+            if lparam == 0 { return 0; }
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam as usize);
-            // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
             let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
             let userdata = if create_param.is_null() {
                 hooks::take_standalone_init_flags()
@@ -179,8 +181,9 @@ pub(crate) unsafe extern "system" fn public_window_callback(
         }
         (0, WM_CREATE) => return -1,
         (_, WM_CREATE) => {
+            if lparam == 0 { return -1; }
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam as usize);
-            // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
             let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
             if create_param.is_null() {
                 // SAFETY: standalone window has no `InitData`; forward `WM_CREATE` cleanly.
@@ -277,6 +280,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                         device_id: DEVICE_ID,
                         event: ev.event,
                         is_synthetic: ev.is_synthetic,
+                        time: (!ev.is_synthetic).then(message_time).flatten(),
                     },
                 );
             }
@@ -298,14 +302,15 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = unsafe { handle_nccalcsize(window, wparam, lparam, userdata) };
             }
             WM_ENTERSIZEMOVE => {
-                userdata
-                    .window_state_lock()
-                    .set_window_flags_in_place(|f| f.insert(WindowFlags::MARKER_IN_SIZE_MOVE));
+                let mut state = userdata.window_state_lock();
+                state.pending_drag = None;
+                state.set_window_flags_in_place(|f| f.insert(WindowFlags::MARKER_IN_SIZE_MOVE));
                 result = ProcResult::Value(0);
             }
             WM_EXITSIZEMOVE => {
                 let was_dragging = {
                     let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
                     let d = mem::take(&mut state.dragging);
                     state.set_window_flags_in_place(|f| f.remove(WindowFlags::MARKER_IN_SIZE_MOVE));
                     d
@@ -317,7 +322,11 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_NCLBUTTONDOWN => {
-                let is_dragging = userdata.window_state_lock().dragging;
+                let is_dragging = {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.dragging
+                };
                 if is_dragging {
                     // SAFETY: forwards programmatic drag/resize to Win32 modal move/size loop.
                     let res = unsafe { DefWindowProcW(window, msg, wparam, lparam) };
@@ -343,7 +352,19 @@ pub(crate) unsafe fn public_window_callback_inner(
                 userdata.send_window_event(window_id, WindowEvent::CloseRequested);
                 result = ProcResult::Value(0);
             }
+            WM_CANCELMODE => {
+                userdata.window_state_lock().pending_drag = None;
+                result = ProcResult::DefWindowProc(wparam);
+            }
             WM_DESTROY => {
+                {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.active_pointer_down = None;
+                    state.promoted_drag_pointer = None;
+                    state.active_rune_pointers.clear();
+                    state.forwarded_drag_pointers.clear();
+                }
                 MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);
                 result = ProcResult::Value(0);
@@ -384,35 +405,27 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_SHOWWINDOW => {
-                userdata.atomics.visible.store(wparam != 0, Ordering::Relaxed);
-                MouseProperties::sync_os_cursor_for_window(
-                    &userdata.window_state,
-                    window,
-                    wparam == 0,
-                );
+                // Only `lparam == 0` is an explicit `ShowWindow`; `SW_OTHERZOOM`/`SW_OTHERUNZOOM`
+                // must not flip visibility, while parent hide/show arrives via `WM_WINDOWPOSCHANGED`.
+                if lparam == 0 {
+                    WindowState::sync_external_visibility(&userdata.window_state, window, wparam != 0);
+                }
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_WINDOWPOSCHANGED => {
+                if lparam == 0 {
+                    result = ProcResult::Value(0);
+                    return;
+                }
                 let wp_ptr = std::ptr::with_exposed_provenance::<WINDOWPOS>(lparam as usize);
-                // SAFETY: `lparam` addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
+                // SAFETY: `lparam` is non-null (checked above) and addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
                 let wp = unsafe { wp_ptr.read() };
-                let sync_clear = if (wp.flags & SWP_SHOWWINDOW) != 0 {
-                    userdata.atomics.visible.store(true, Ordering::Relaxed);
-                    Some(false)
+                if (wp.flags & SWP_SHOWWINDOW) != 0 {
+                    WindowState::sync_external_visibility(&userdata.window_state, window, true);
                 } else if (wp.flags & SWP_HIDEWINDOW) != 0 {
-                    userdata.atomics.visible.store(false, Ordering::Relaxed);
-                    Some(true)
+                    WindowState::sync_external_visibility(&userdata.window_state, window, false);
                 } else if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) {
-                    Some(false)
-                } else {
-                    None
-                };
-                if let Some(clear_in_window) = sync_clear {
-                    MouseProperties::sync_os_cursor_for_window(
-                        &userdata.window_state,
-                        window,
-                        clear_in_window,
-                    );
+                    MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
                 }
                 if (wp.flags & SWP_NOMOVE) == 0 {
                     userdata.send_window_event(
@@ -429,6 +442,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                 );
                 {
                     let mut state = userdata.window_state_lock();
+                    if !state
+                        .window_flags()
+                        .contains(WindowFlags::MARKER_IN_SIZE_MOVE)
+                    {
+                        state.pending_drag = None;
+                    }
                     if !state.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
                         match wparam as u32 {
                             SIZE_MAXIMIZED => state.set_window_flags_in_place(|f| {
@@ -562,6 +581,9 @@ pub(crate) unsafe fn public_window_callback_inner(
                 let is_active = wparam != 0;
                 let (changed, mut flags) = {
                     let mut state = userdata.window_state_lock();
+                    if !is_active {
+                        state.pending_drag = None;
+                    }
                     (state.set_active(is_active), state.window_flags)
                 };
                 if changed {
@@ -589,7 +611,11 @@ pub(crate) unsafe fn public_window_callback_inner(
             }
             WM_KILLFOCUS => {
                 userdata.hooks.clear_mouse_activate();
-                let changed = userdata.window_state_lock().set_focused(false);
+                let changed = {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.set_focused(false)
+                };
                 if changed {
                     lose_active_focus(window, window_id, userdata);
                 }
@@ -676,6 +702,7 @@ fn gain_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
 }
 
 fn lose_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
+    raw_input::reset_absolute_mouse();
     userdata.window_state_lock().modifiers_state = ModifiersState::empty();
     MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
     userdata.send_window_event(
@@ -727,7 +754,7 @@ pub(crate) unsafe extern "system" fn thread_event_target_callback(
             WM_INPUT_DEVICE_CHANGE => {
                 let event = match wparam as u32 {
                     GIDC_ARRIVAL => DeviceEvent::Added,
-                    GIDC_REMOVAL => DeviceEvent::Removed,
+                    GIDC_REMOVAL => { raw_input::reset_absolute_mouse_device(DeviceId(lparam as usize as u64)); DeviceEvent::Removed }
                     _ => return 0,
                 };
                 userdata.event_loop_runner.send_event(InternalEvent::DeviceEvent {

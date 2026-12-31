@@ -1,9 +1,9 @@
-use super::super::{Pixels, Scene, Target, drift, paint};
-use super::*;
+use super::shade_image as image;
+use super::{Pixels, Scene, Target, drift, paint};
 use crate::color::Color;
 use crate::el::{Direction, El, Shadow, el};
 use crate::pixels::ImageAtlas;
-use crate::render::{Gpu, Instance, KIND_INSET, KIND_SHADOW, NO_CLIP, Offscreen, Renderer};
+use crate::render::{Gpu, Instance, KIND_INSET, KIND_SHADOW, Kind, NO_CLIP, Offscreen, Renderer};
 use crate::runtime::{Cx, Env, Runtime};
 use crate::text::Atlas;
 
@@ -33,29 +33,6 @@ fn inset_shadow(rect: [f32; 4], radii: [f32; 4], spread: f32, sigma: f32, offset
     }
 }
 
-/// Brute-force 2D Gaussian blur of a rounded box centered at the origin, evaluated at `p`.
-fn gaussian_blur_box(p: [f32; 2], half: [f32; 2], radii: [f32; 4], sigma: f32) -> f32 {
-    let reach = (4.0 * sigma).ceil() as i32;
-    let sub = 4;
-    let h = 1.0 / sub as f32;
-    let inv_two_s2 = 1.0 / (2.0 * sigma * sigma);
-    let mut num = 0.0f64;
-    let mut den = 0.0f64;
-    for dy in (-reach * sub)..=(reach * sub) {
-        let oy = dy as f32 * h;
-        let wy = (-f64::from(oy * oy * inv_two_s2)).exp();
-        for dx in (-reach * sub)..=(reach * sub) {
-            let ox = dx as f32 * h;
-            let w = wy * (-f64::from(ox * ox * inv_two_s2)).exp();
-            den += w;
-            if sd_rounded([p[0] - ox, p[1] - oy], half, radii) <= 0.0 {
-                num += w;
-            }
-        }
-    }
-    (num / den) as f32
-}
-
 fn render_gpu_bgra(gpu: &Gpu, instances: &[Instance], size: (u32, u32), clear: [f32; 4]) -> Vec<u8> {
     let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
@@ -68,122 +45,6 @@ fn render_gpu_bgra(gpu: &Gpu, instances: &[Instance], size: (u32, u32), clear: [
     target.copy(&mut enc);
     renderer.submit(&gpu.queue, enc);
     target.read(&gpu.device)
-}
-
-#[test]
-fn mixed_corner_shadow_is_mirror_symmetric() {
-    let rect = [20.0, 20.0, 80.0, 32.0];
-    let cx = rect[0] + rect[2] * 0.5;
-    let cy = rect[1] + rect[3] * 0.5;
-
-    // Outer shadow: [4, 12, 12, 12] vs its horizontal mirror [12, 4, 12, 12].
-    let left_tail = outer_shadow(rect, [4.0, 12.0, 12.0, 12.0], 2.5);
-    let right_tail = outer_shadow(rect, [12.0, 4.0, 12.0, 12.0], 2.5);
-    for dy in [-18.0f32, -15.0, -12.0, 0.0, 12.0, 15.0, 18.0] {
-        for dx in [-43.0f32, -39.0, -35.0, -20.0, 0.0, 20.0, 35.0, 39.0, 43.0] {
-            let a = boxes(&left_tail, Kind::Shadow, [cx + dx, cy + dy])[3];
-            let b = boxes(&right_tail, Kind::Shadow, [cx - dx, cy + dy])[3];
-            assert!(
-                (a - b).abs() <= 1e-5,
-                "outer shadow not mirror-symmetric at offset ({dx}, {dy}): left_tail={a}, mirrored right_tail={b}",
-            );
-        }
-    }
-    // Just outside the tight 4 px top-left corner must be darker than outside the 12 px top-right corner.
-    let near_small = boxes(&left_tail, Kind::Shadow, [cx - 38.0, cy - 14.0])[3];
-    let near_large = boxes(&left_tail, Kind::Shadow, [cx + 38.0, cy - 14.0])[3];
-    assert!(
-        near_small > near_large + 0.2,
-        "tight corner must cast a fuller shadow than rounded corner: small={near_small}, large={near_large}",
-    );
-
-    // Inset shadow: [4, 12, 12, 12] vs its horizontal mirror [12, 4, 12, 12].
-    let inset_left = inset_shadow(rect, [4.0, 12.0, 12.0, 12.0], 2.0, 2.5, [0.0, 2.0]);
-    let inset_right = inset_shadow(rect, [12.0, 4.0, 12.0, 12.0], 2.0, 2.5, [0.0, 2.0]);
-    for dy in [-14.0f32, -10.0, 0.0, 10.0, 14.0] {
-        for dx in [-36.0f32, -32.0, -20.0, 0.0, 20.0, 32.0, 36.0] {
-            let a = boxes(&inset_left, Kind::Inset, [cx + dx, cy + dy])[3];
-            let b = boxes(&inset_right, Kind::Inset, [cx - dx, cy + dy])[3];
-            assert!(
-                (a - b).abs() <= 1e-5,
-                "inset shadow not mirror-symmetric at offset ({dx}, {dy}): inset_left={a}, mirrored inset_right={b}",
-            );
-        }
-    }
-}
-
-#[test]
-fn mixed_corner_shadow_matches_gaussian_blur_reference() {
-    let rect = [20.0, 20.0, 80.0, 32.0];
-    let half = [40.0, 16.0];
-    let cx = rect[0] + half[0];
-    let cy = rect[1] + half[1];
-    let sigma = 2.0;
-    let diag = std::f32::consts::FRAC_1_SQRT_2;
-
-    for radii in [[12.0; 4], [4.0, 12.0, 12.0, 12.0], [0.0, 12.0, 4.0, 8.0]] {
-        let inst = outer_shadow(rect, radii, sigma);
-        let corners = [
-            (-1.0f32, -1.0f32, radii[0]),
-            (1.0, -1.0, radii[1]),
-            (1.0, 1.0, radii[2]),
-            (-1.0, 1.0, radii[3]),
-        ];
-        for (sx, sy, r) in corners {
-            for out in [1.0f32, 2.0, 4.0] {
-                let d = r * (1.0 - diag) - out * diag;
-                let p = [sx * (half[0] - d), sy * (half[1] - d)];
-                let got = boxes(&inst, Kind::Shadow, [cx + p[0], cy + p[1]])[3];
-                let want = gaussian_blur_box(p, half, radii, sigma);
-                assert!(
-                    (got - want).abs() <= 0.02,
-                    "radii {radii:?}, {out} px outside corner ({sx}, {sy}) at {p:?}: got {got}, reference {want}",
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn shadow_row_matches_per_pixel_shadow_for_mixed_and_equal_corners() {
-    let rect = [24.0, 24.0, 96.0, 48.0];
-    let cx = rect[0] + rect[2] * 0.5;
-    let cases = [
-        outer_shadow(rect, [12.0; 4], 3.0),
-        outer_shadow(rect, [4.0, 12.0, 12.0, 12.0], 2.5),
-        outer_shadow(rect, [0.0, 14.0, 6.0, 10.0], 1.5),
-        Instance {
-            radii: [10.0, 10.0, 10.0, 6.0],
-            uv: [8.0, 8.0, 80.0, 32.0],
-            ..outer_shadow(rect, [10.0; 4], 3.0)
-        },
-    ];
-    for inst in &cases {
-        for y in 12..84 {
-            let py = y as f32 + 0.5;
-            let row = shadow_row(inst, py);
-            for x in 12..132 {
-                let px = x as f32 + 0.5;
-                let dx = px - cx;
-                let cov = if row.inside(dx) { SHADOW_INSIDE } else { row.sum(dx) };
-                let from_row = shadow_cov(inst, &row, px, cov);
-                let per_px = boxes(inst, Kind::Shadow, [px, py]);
-                assert_eq!(
-                    from_row.map(f32::to_bits),
-                    per_px.map(f32::to_bits),
-                    "ShadowRow diverged from boxes at ({px}, {py}) for radii {:?} uv {:?}",
-                    inst.radii,
-                    inst.uv,
-                );
-                if inst.uv[2] <= 0.0
-                    && let Some((reach, flat_cov)) = row.flat()
-                    && dx.abs() <= reach
-                {
-                    assert_eq!(cov.to_bits(), flat_cov.to_bits(), "flat span mismatch at ({px}, {py})");
-                }
-            }
-        }
-    }
 }
 
 #[test]
@@ -243,8 +104,10 @@ fn mixed_and_rtl_mirrored_shadows_match_gpu_and_mirror_pixels() {
             max_cpu_mirror = max_cpu_mirror.max((0..4).map(|k| cl[k].abs_diff(cr[k])).max().unwrap());
         }
     }
-    assert!(max_gpu_mirror <= 1, "GPU RTL shadow is not the horizontal mirror of LTR: max diff {max_gpu_mirror}");
-    assert!(max_cpu_mirror <= 1, "CPU RTL shadow is not the horizontal mirror of LTR: max diff {max_cpu_mirror}");
+    // Default ±3/255 element-local TPDF shadow-alpha dither is keyed by `x` rather than `w - 1 - x`,
+    // so mirrored pixels can differ by up to 2 * 3 + 1 LSB (while CPU and GPU still match within 2 LSB above).
+    assert!(max_gpu_mirror <= 7, "GPU RTL shadow is not the horizontal mirror of LTR: max diff {max_gpu_mirror}");
+    assert!(max_cpu_mirror <= 7, "CPU RTL shadow is not the horizontal mirror of LTR: max diff {max_cpu_mirror}");
 }
 
 #[test]
@@ -331,37 +194,47 @@ fn sub_texel_and_degenerate_image_never_panics() {
         paint(&scene, &mut Target::new(&mut buf, w, h), 1).expect("CPU paints degenerate image");
         assert_eq!(buf, clear_buf, "degenerate image rect={rect:?} uv={uv:?} should draw nothing");
         // Also exercise `shade::image` directly for inputs `pixel_bounds` skips (like zero rect).
-        let img = super::super::Image::untracked(images.pages[placed.page].width, std::borrow::Cow::Borrowed(images.pages[placed.page].data()));
+        let img = super::Image::untracked(images.pages[placed.page].width, std::borrow::Cow::Borrowed(images.pages[placed.page].data()));
         assert_eq!(image(&inst, &img, [8.5, 8.5]), [0.0; 4], "shade::image rect={rect:?} uv={uv:?}");
     }
 
-    // End-to-end: SurfaceFit::Fill (or unscaled in a sub-pixel box) emits a sub-texel KIND_IMAGE
-    // crop and paints through cpu_boot without panicking.
+    // End-to-end: SurfaceFit::Fill (or unscaled in a sub-pixel box) emits a direct sub-texel
+    // KIND_IMAGE uv span when anchored at a whole-texel origin (Start), and routes fractional
+    // crop origins (Center) through IMAGE_WRAP_EXTEND; both must paint through cpu_boot cleanly.
     for (bw, bh, unscaled) in [(0.4f32, 24.0f32, false), (24.0, 0.4, false), (0.4, 0.4, true)] {
-        let img = crate::pixels::Pixels::new();
-        img.set(8, 8, [20, 120, 220, 255].repeat(8 * 8));
-        let mut rt = Runtime::new(
-            (img, bw, bh, unscaled),
-            |(img, bw, bh, unscaled), _| {
-                el().size(32.0, 32.0).child(
-                    el().absolute(4.0, 4.0)
-                        .size(*bw, *bh)
-                        .pixels_fit(img, crate::SurfaceFit::Fill)
-                        .surface_unscaled(*unscaled),
-                )
-            },
-            (32.0, 32.0),
-            Env { scale: 1.0, system_dark: false },
-        );
-        rt.set_srgb_blend(true);
-        rt.frame(0.0);
-        assert!(
-            rt.instances.iter().any(|i| i.kind() == Some(Kind::Image) && (i.uv[2] < 1.0 || i.uv[3] < 1.0)),
-            "expected a sub-texel KIND_IMAGE crop for ({bw}, {bh})",
-        );
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true);
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        paint(&scene, &mut Target::new(&mut buf, w, h), 1).expect("CPU paints sub-pixel SurfaceFit::Fill");
+        for anchor in [crate::Align::Start, crate::Align::Center] {
+            let img = crate::pixels::Pixels::new();
+            img.set(8, 8, [20, 120, 220, 255].repeat(8 * 8));
+            let mut rt = Runtime::new(
+                (img, bw, bh, unscaled, anchor),
+                |(img, bw, bh, unscaled, anchor), _| {
+                    el().size(32.0, 32.0).child(
+                        el().absolute(4.0, 4.0)
+                            .size(*bw, *bh)
+                            .pixels_fit(img, crate::SurfaceFit::Fill)
+                            .surface_anchor(*anchor, *anchor)
+                            .surface_unscaled(*unscaled),
+                    )
+                },
+                (32.0, 32.0),
+                Env { scale: 1.0, system_dark: false },
+            );
+            rt.set_srgb_blend(true);
+            rt.frame(0.0);
+            let wrap_extend = crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32;
+            let matched = rt.instances.iter().any(|i| {
+                i.kind() == Some(Kind::Image)
+                    && if anchor == crate::Align::Start {
+                        i.uv[2] < 1.0 || i.uv[3] < 1.0
+                    } else {
+                        i.params[3] == wrap_extend && (i.rect[2] < i.border[2] || i.rect[3] < i.border[3])
+                    }
+            });
+            assert!(matched, "expected a sub-texel KIND_IMAGE crop for ({bw}, {bh}, {anchor:?})");
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true);
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            paint(&scene, &mut Target::new(&mut buf, w, h), 1).expect("CPU paints sub-pixel SurfaceFit::Fill");
+        }
     }
 
     // Degenerate shadow, inset shadow and round-cap segment clamps must never panic either.
@@ -890,46 +763,65 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
 }
 
 #[test]
-fn clip_alpha_rejects_empty_and_inverted_fractional_clips() {
-    use crate::render::{KIND_RECT, pack_fade};
+fn dithered_gradients_and_shadows_match_gpu_and_skip_hdr() {
+    use crate::render::{KIND_GRADIENT, KIND_RADIAL};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (w, h) = (128u32, 64u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let grad = Instance {
+        rect: [0.0, 0.0, 128.0, 32.0],
+        radii: [0.0; 4],
+        fill: [0.06, 0.08, 0.12, 0.25],
+        border: [0.0; 4],
+        params: [0.0, KIND_GRADIENT, 0.0, 1.0],
+        uv: [0.07, 0.09, 0.13, 0.30],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let radial = Instance {
+        rect: [0.0, 32.0, 64.0, 32.0],
+        radii: [0.0; 4],
+        fill: [0.10, 0.12, 0.16, 1.0],
+        border: [0.12, 0.14, 0.18, 1.0],
+        params: [0.0, KIND_RADIAL, 0.0, 1.0],
+        uv: [32.0, 16.0, 32.0, 16.0],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let shadow = Instance {
+        fill: [0.0, 0.0, 0.0, 0.45],
+        ..outer_shadow([76.0, 38.0, 36.0, 18.0], [4.0; 4], 6.0)
+    };
+    let instances = [grad, radial, shadow];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
 
-    let make = |clip: [f32; 4], soft: bool, rounded: bool| {
-        let mut inst = Instance {
-            rect: [0.0, 0.0, 64.0, 64.0],
-            radii: [0.0; 4],
-            fill: [1.0, 0.0, 0.0, 1.0],
-            border: [0.0; 4],
-            params: [0.0, KIND_RECT, 0.0, 1.0],
-            uv: [0.0; 4],
-            clip,
-            fade: [0; 4],
-        };
-        if soft {
-            inst.fade = pack_fade([4.0; 4], clip, clip);
-        }
-        if rounded {
-            inst.round_clip_corners([6.0; 4]);
-        }
-        Clip::of(&inst)
+    let render_gpu = |dither: bool| -> Vec<u8> {
+        let format = rune_gpu::TextureFormat::Bgra8Unorm;
+        let mut renderer = Renderer::new(&gpu.device, format);
+        assert!(renderer.dither(), "Renderer defaults to dither == true");
+        renderer.set_srgb_blend(true);
+        renderer.set_dither(dither);
+        let mut a = Atlas::new();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut a, &instances, (w, h));
+        let target = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
     };
 
-    for clip in [
-        [10.4, 20.4, 10.4, 20.4],
-        [10.4, 20.6, 10.4, 50.0],
-        [10.6, 20.4, 10.4, 50.0],
-    ] {
-        for (soft, rounded) in [(false, false), (true, false), (false, true)] {
-            let c = make(clip, soft, rounded);
-            for p in [[10.4, 20.4], [10.5, 20.5], [10.5, 30.5]] {
-                assert_eq!(
-                    c.alpha(p),
-                    0.0,
-                    "empty/inverted clip {clip:?} (soft={soft}, rounded={rounded}) must have 0 alpha at {p:?}"
-                );
-            }
-        }
-    }
+    let gpu_on = render_gpu(true);
+    let gpu_off = render_gpu(false);
+    assert_ne!(gpu_on, gpu_off, "8-bit GPU renderer must dither when enabled");
 
-    let sub = make([10.4, 20.4, 10.6, 20.6], false, false);
-    assert!(sub.alpha([10.5, 20.5]) > 0.0, "non-empty subpixel clip must retain positive coverage");
+    let mut cpu_on = vec![0u8; (w * h * 4) as usize];
+    let scene_on = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).dither(true);
+    paint(&scene_on, &mut Target::new(&mut cpu_on, w, h), 1).expect("CPU paints dithered");
+    let d = drift(Pixels::bgra(&cpu_on, w, h, w as usize * 4), Pixels::bgra(&gpu_on, w, h, w as usize * 4));
+    assert_eq!(d.over_two, 0, "dithered CPU/GPU drift exceeded 2 LSB: {d:?}");
+
+    // HDR `Rgba16Float` targets never enable dithering.
+    let hdr = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    assert_eq!(hdr.dither_mask(), 0, "Rgba16Float must keep dithering off");
 }

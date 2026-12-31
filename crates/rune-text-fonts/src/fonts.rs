@@ -25,6 +25,8 @@ pub mod families;
 #[doc(hidden)]
 pub mod family_features;
 #[doc(hidden)]
+pub mod family_size_adjust;
+#[doc(hidden)]
 pub mod full_faces;
 #[doc(hidden)]
 pub mod hidden_axes;
@@ -40,6 +42,10 @@ pub use rune_text_types::locale;
 pub mod on_demand;
 #[doc(hidden)]
 pub mod optical_scale;
+/// Whether the opt-in browser-only `web-platform-text` mode is active on this target.
+#[doc(hidden)]
+pub const WEB_PLATFORM_TEXT: bool =
+    cfg!(all(target_arch = "wasm32", target_os = "unknown", feature = "web-platform-text"));
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 #[doc(hidden)]
 pub mod platform_face;
@@ -65,6 +71,8 @@ pub use state::FontState;
 pub use system_fonts::needs_no_font;
 #[doc(hidden)]
 pub mod system_weight;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+mod width_cache;
 #[doc(hidden)]
 pub mod trak;
 #[doc(hidden)]

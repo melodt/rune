@@ -3,6 +3,8 @@
 //! accessible descendants exposed, matching native AccessKit (`a11y/tree.rs`), whereas
 //! `a11y_hidden`, `inert`, `secure`, zero opacity, and `list-marker` continue to prune.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
@@ -303,7 +305,7 @@ fn role_none_preserves_enclosing_container_parent_and_nested_control_siblings() 
     let tab_a = find_key(&items, "tab-a").expect("tab-a");
     let close_a = find_key(&items, "close-a").expect("close-a inside role(none) in tab");
     assert_eq!(tab_a["a"], json!(tabs_idx));
-    assert_eq!(close_a["a"], json!(tabs_idx));
+    assert_eq!(close_a.get("a"), items[tabs_idx].get("a"), "close button siblings the tablist");
     assert_eq!(close_a["t"], "Close Tab A");
 }
 

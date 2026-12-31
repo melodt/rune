@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rune::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, unpack_fade};
+use rune::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT, Kind, NO_CLIP, unpack_fade};
 use rune::runtime::ElementInfo;
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, ScrollBars, ScrollFade, col};
 use rune_kit::{Cell, Kit, ScrollBarStyle, Table, TableColumn, TableState};
@@ -427,15 +427,49 @@ fn effective_clip_fade(instances: &[Instance], target_idx: usize) -> ([f32; 4], 
     (clip, fade)
 }
 
+fn resolved_fade<S>(rt: &Runtime<S>, inst: &Instance) -> [f32; 4] {
+    let mut w = unpack_fade(inst.fade).0;
+    let nodes = rt.spatial_nodes();
+    let mut sid = usize::from(inst.spatial_id());
+    for _ in 0..4 {
+        let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+        let sw = unpack_fade(sn.fade).0;
+        for e in 0..4 {
+            if sw[e].abs() > w[e].abs() {
+                w[e] = sw[e];
+            }
+        }
+        sid = ((sn.meta >> 8) & 0xFF) as usize;
+    }
+    w
+}
+
 fn glyphs_in<S>(rt: &Runtime<S>, bounds: [f32; 4]) -> Vec<&Instance> {
+    let nodes = rt.spatial_nodes();
     rt.instances()
         .iter()
         .filter(|i| {
-            if i.params[1] != KIND_GLYPH {
+            if i.kind() != Some(Kind::Glyph) {
                 return false;
             }
-            let cx = i.rect[0] + i.rect[2] * 0.5;
-            let cy = i.rect[1] + i.rect[3] * 0.5;
+            let (off, clip) = match (i.spatial_id() != 0).then(|| nodes.get(usize::from(i.spatial_id()))).flatten() {
+                Some(n) => (
+                    n.offset,
+                    [
+                        (i.clip[0] + n.offset[0]).max(n.clip[0]),
+                        (i.clip[1] + n.offset[1]).max(n.clip[1]),
+                        (i.clip[2] + n.offset[0]).min(n.clip[2]),
+                        (i.clip[3] + n.offset[1]).min(n.clip[3]),
+                    ],
+                ),
+                None => ([0.0; 2], i.clip),
+            };
+            let (x0, y0) = (i.rect[0] + off[0], i.rect[1] + off[1]);
+            let (x1, y1) = (x0 + i.rect[2], y0 + i.rect[3]);
+            if !(x1 > clip[0] && x0 < clip[2] && y1 > clip[1] && y0 < clip[3]) {
+                return false;
+            }
+            let (cx, cy) = (x0 + i.rect[2] * 0.5, y0 + i.rect[3] * 0.5);
             cx >= bounds[0] && cx <= bounds[0] + bounds[2] && cy >= bounds[1] && cy <= bounds[1] + bounds[3]
         })
         .collect()
@@ -449,12 +483,17 @@ fn below_y(rect: [f32; 4], min_y: f32) -> [f32; 4] {
 
 fn thumb_fade<S>(rt: &Runtime<S>, track: &str) -> [f32; 4] {
     let r = find_thumb(rt, track).rect;
+    let nodes = rt.spatial_nodes();
     let inst = rt
         .instances()
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, r) && i.fill[3] > 0.0)
+        .find(|i| {
+            let off = nodes.get(usize::from(i.spatial_id())).map_or([0.0; 2], |n| n.offset);
+            let ir = [i.rect[0] + off[0], i.rect[1] + off[1], i.rect[2], i.rect[3]];
+            i.kind() == Some(Kind::Rect) && rect_close(ir, r) && i.fill[3] > 0.0
+        })
         .unwrap_or_else(|| panic!("missing rendered thumb instance for {track}: {r:?}"));
-    unpack_fade(inst.fade).0
+    resolved_fade(rt, inst)
 }
 
 #[test]
@@ -470,7 +509,7 @@ fn table_scroll_fade_default_zero_and_narrow_vertical() {
             rt.update(|_, tx| tx.scroll_to_instant("grid/viewport", 120.0, 120.0));
             frames(&mut rt, 2);
             assert!(
-                rt.instances().iter().all(|i| unpack_fade(i.fade).0 == [0.0; 4]),
+                rt.instances().iter().all(|i| resolved_fade(&rt, i) == [0.0; 4]),
                 "default/zero scroll_fade must emit zero fade widths (wide={scroll_wide}, fade={fade:?})",
             );
         }
@@ -490,8 +529,9 @@ fn table_scroll_fade_default_zero_and_narrow_vertical() {
     let at_top = glyphs_in(&rt, r2_c1);
     assert!(!at_top.is_empty(), "visible body cell emits glyphs at y=0");
     for g in &at_top {
-        let [l, t, r, b] = unpack_fade(g.fade).0;
-        assert_eq!((l, t, r), (0.0, 0.0, 0.0), "at y=0 only bottom edge fades: {:?}", unpack_fade(g.fade).0);
+        let fade = resolved_fade(&rt, g);
+        let [l, t, r, b] = fade;
+        assert_eq!((l, t, r), (0.0, 0.0, 0.0), "at y=0 only bottom edge fades: {fade:?}");
         assert!(b > 0.0, "at y=0 bottom edge fades: {b}");
     }
 
@@ -502,16 +542,17 @@ fn table_scroll_fade_default_zero_and_narrow_vertical() {
     let scrolled = glyphs_in(&rt, r5_c1);
     assert!(!scrolled.is_empty(), "visible body cell emits glyphs at y=120");
     for g in &scrolled {
-        let [l, t, r, b] = unpack_fade(g.fade).0;
-        assert_eq!((l, r), (0.0, 0.0), "narrow table keeps horizontal fades at zero: {:?}", unpack_fade(g.fade).0);
-        assert!(t > 0.0 && b > 0.0, "at y=120 both top and bottom fade: {:?}", unpack_fade(g.fade).0);
+        let fade = resolved_fade(&rt, g);
+        let [l, t, r, b] = fade;
+        assert_eq!((l, r), (0.0, 0.0), "narrow table keeps horizontal fades at zero: {fade:?}");
+        assert!(t > 0.0 && b > 0.0, "at y=120 both top and bottom fade: {fade:?}");
     }
 
     let c1_hdr = header_by_id(&rt, "c1").expect("c1 header").rect;
     let hdr_glyphs = glyphs_in(&rt, c1_hdr);
     assert!(!hdr_glyphs.is_empty(), "header emits glyphs");
     for g in &hdr_glyphs {
-        assert_eq!(unpack_fade(g.fade).0, [0.0; 4], "narrow table header stays unfaded");
+        assert_eq!(resolved_fade(&rt, g), [0.0; 4], "narrow table header stays unfaded");
     }
     assert_eq!(thumb_fade(&rt, "scroll-bar"), [0.0; 4], "vertical scroll-bar thumb stays unfaded");
 }
@@ -708,5 +749,82 @@ fn table_scroll_fade_wide_frozen_leading_and_trailing_bands() {
         let [l, t, r, _] = unpack_fade(g.fade).0;
         assert!(l > 0.0 && r > 0.0, "c4 header fades both sides beside frozen groups: {:?}", unpack_fade(g.fade).0);
         assert_eq!(t, 0.0, "c4 header top fade stays 0.0: {:?}", unpack_fade(g.fade).0);
+    }
+}
+
+#[test]
+fn table_scroll_fade_fades_row_own_paint_beside_frozen_columns() {
+    struct RowApp {
+        table: TableState,
+        trail: usize,
+        custom_fill: bool,
+    }
+    fn row_view(s: &RowApp, _: &mut Cx<RowApp>) -> El {
+        let k = Kit::neutral(false);
+        let mut t = Table::new(
+            |s: &RowApp| &s.table,
+            |s: &mut RowApp| &mut s.table,
+            |_: &RowApp| 20,
+            |_: &RowApp, i| Cow::Owned(format!("r{i}")),
+        )
+        .scroll_wide(true)
+        .frozen_columns(1)
+        .frozen_trailing_columns(s.trail)
+        .scroll_bar(true)
+        .scroll_fade(ScrollFade::strength(24.0))
+        .on_select(|_: &mut RowApp, _, _| {})
+        .row(|s: &RowApp, _i, r| {
+            if s.custom_fill {
+                r.fill(rune::Color::srgb_u8(204, 217, 230))
+            } else {
+                r
+            }
+        });
+        for c in 0..10 {
+            t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(120.0));
+        }
+        col()
+            .size(480.0, 300.0)
+            .child(t.cell(|_: &RowApp, i, c| Cell::text(format!("{c}-{i}"))).build(s, &k).h(300.0))
+    }
+
+    for (trail, custom_fill) in [(1usize, true), (0, true), (1, false)] {
+        let mut state = TableState::new().key("grid");
+        state.select("r0");
+        let mut rt = Runtime::new(
+            RowApp { table: state, trail, custom_fill },
+            row_view,
+            (480.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        frames(&mut rt, 4);
+        rt.update(|_, tx| tx.scroll_to_instant("grid/viewport-scroll-area/viewport", 132.0, 0.0));
+        frames(&mut rt, 3);
+
+        let c0_hdr = header_by_id(&rt, "c0").expect("c0 header").rect;
+        let c0_right = c0_hdr[0] + c0_hdr[2];
+        let c9_left = (trail > 0).then(|| header_by_id(&rt, "c9").expect("c9 header").rect[0]);
+        let row_rects: Vec<&Instance> = rt
+            .instances()
+            .iter()
+            .filter(|i| i.params[1] == KIND_RECT && i.rect[2] > 600.0 && i.rect[1] > c0_hdr[1] + c0_hdr[3] - 1.0 && i.fill[3] > 0.005)
+            .collect();
+        assert!(!row_rects.is_empty(), "trail={trail} custom={custom_fill}: expected wide row rects");
+        for inst in row_rects {
+            let (fw, fo) = unpack_fade(inst.fade);
+            assert!(
+                (inst.clip[0] - c0_right).abs() < 0.5 && fw[0] > 0.0 && fo[0] <= 0.02,
+                "trail={trail} custom={custom_fill}: leading row paint {:?} clip {:?} fade {fw:?} off {fo:?}",
+                inst.rect, inst.clip,
+            );
+            if let Some(right_edge) = c9_left {
+                assert!(
+                    (inst.clip[2] - right_edge).abs() < 0.5 && fw[2] > 0.0 && fo[2] <= 0.02,
+                    "trail={trail} custom={custom_fill}: trailing row paint {:?} clip {:?} fade {fw:?} off {fo:?}",
+                    inst.rect, inst.clip,
+                );
+            }
+        }
     }
 }

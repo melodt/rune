@@ -1,11 +1,11 @@
 //! Edge chevrons over a sideways scroll viewport ([`rune::El::scroll_x`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Curve, El, Live, ScrollPos, ScrollSource, Spring, Tx, TxHandler, el, icon, row};
+use rune_core::FxHashMap;
 
 use crate::Kit;
 
@@ -27,7 +27,7 @@ struct Edges {
 }
 
 #[derive(Default)]
-struct EdgeMap(HashMap<String, Rc<Edges>>);
+struct EdgeMap(FxHashMap<String, Rc<Edges>>);
 
 fn kept(path: &str) -> Rc<Edges> {
     let slot = rune::runtime_slot(EdgeMap::default, None);
@@ -145,13 +145,14 @@ pub struct ScrollOverflow {
     key: String,
     viewport: El,
     fill: Option<Color>,
+    corner_radius: f32,
 }
 
 impl ScrollOverflow {
     /// Creates an overflow wrapper for a horizontal scroll `viewport`, keying the viewport `key`
     /// and the wrapper `{key}-overflow`.
     pub fn new(key: impl Into<String>, viewport: El) -> Self {
-        ScrollOverflow { key: key.into(), viewport, fill: None }
+        ScrollOverflow { key: key.into(), viewport, fill: None, corner_radius: 0.0 }
     }
 
     /// Sets the backing colour behind the chevrons (the surface the viewport sits on). Defaults
@@ -161,11 +162,19 @@ impl ScrollOverflow {
         self
     }
 
+    /// Rounds each edge chevron's outer corners so the wrapper does not need a rounded clip that
+    /// would cut off cross-axis ring or shadow overhang on the viewport.
+    pub(crate) fn corner_radius(mut self, radius: f32) -> Self {
+        self.corner_radius = finite_non_neg(radius);
+        self
+    }
+
     /// Builds the wrapped viewport and edge chevrons using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
-        let look = Look::from_kit(k, self.fill);
+        let mut look = Look::from_kit(k, self.fill);
+        look.corner_radius = self.corner_radius;
         let key = self.key;
-        let viewport = self.viewport.key(key.clone()).shrink().min_w(0.0).bind_path(|path, patch| {
+        let viewport = self.viewport.key(key.as_str()).shrink().min_w(0.0).bind_path(|path, patch| {
             let area = path.rsplit_once('/').map_or("", |(p, _)| p);
             let edges = kept(area);
             patch.on_scroll_offset(move |at| edges.follow(at));
@@ -189,6 +198,7 @@ struct Look {
     solid: bool,
     width: f32,
     glyph: f32,
+    corner_radius: f32,
     chevron: &'static rune::Icon,
 }
 
@@ -203,6 +213,7 @@ impl Look {
             solid,
             width: k.text_size(WIDTH),
             glyph: k.text_size(GLYPH),
+            corner_radius: 0.0,
             chevron: k.glyph.chevron_down,
         }
     }
@@ -216,8 +227,14 @@ fn chevron(look: &Look, edges: &Rc<Edges>, end: bool, target: String) -> El {
         .w(w)
         .center()
         .hover_group()
+        .focusable(false)
+        .no_focus_ring()
         .a11y_hidden()
         .live_opacity(edges.shown[usize::from(end)].smooth_with(FADE));
+    if look.corner_radius > 0.0 {
+        let r = look.corner_radius;
+        backing = backing.corners(if end { [0.0, r, r, 0.0] } else { [r, 0.0, 0.0, r] });
+    }
     backing = if look.solid {
         let side = if end { [0.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 0.0] };
         backing.fill(look.fill).border_sides(side, look.border)

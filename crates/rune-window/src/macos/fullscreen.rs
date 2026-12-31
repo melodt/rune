@@ -24,8 +24,9 @@ use super::monitor::{
     self, find_native_display_mode, monitor_for_screen, ns_screen_for_display_id,
 };
 use super::objc::{retain_static_str, set_style_flag};
+use super::window::{MAX_CONTENT_EXTENT, sanitize_content_bound};
 use super::window_delegate::RuneWindowDelegate;
-use crate::dpi::{LogicalSize, Size};
+use crate::dpi::Size;
 use crate::monitor::{MonitorHandle, MonitorNativeId, VideoModeInfo};
 use crate::platform::macos::OptionAsAlt;
 use crate::window::{Fullscreen, Theme, WindowLevel};
@@ -115,6 +116,10 @@ pub(crate) enum FullscreenHideAction {
 }
 
 impl FullscreenHideState {
+    pub(crate) const fn has_pending_hide(self) -> bool {
+        matches!(self, Self::Entering { hide_after: true } | Self::Exiting { hide_after: true })
+    }
+
     pub(crate) fn step(&mut self, event: FullscreenHideEvent) -> FullscreenHideAction {
         let (next, action) = match (*self, event) {
             (
@@ -386,6 +391,10 @@ impl RuneWindowDelegate {
         }
     }
 
+    pub(crate) fn has_pending_hide(&self) -> bool {
+        self.state().fullscreen_hide.get().has_pending_hide()
+    }
+
     pub(crate) fn cancel_pending_hide(&self) {
         let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
         self.apply_fullscreen_hide_action(action);
@@ -398,7 +407,7 @@ impl RuneWindowDelegate {
         if visible {
             self.state().initial_active.set(true);
             self.cancel_pending_hide();
-            self.window().make_key_and_order_front(None);
+            super::activation::order_front_for_launch(self.window(), self.mtm());
         } else {
             self.state().initial_fullscreen.set(false);
             self.invalidate_fullscreen_retry();
@@ -444,9 +453,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_min_inner_size(&self, dimensions: Option<Size>) {
-        let dim = dimensions.unwrap_or(Size::Logical(LogicalSize::new(0.0, 0.0)));
-        let min = dim.to_logical::<f64>(self.scale_factor());
-        let min_size = NSSize::new(min.width, min.height);
+        let min_size = sanitize_content_bound(dimensions, self.scale_factor(), 0.0);
         self.window().set_content_min_size(min_size);
         self.clamp_inner_size_if_restored(|mut cur| {
             cur.width = cur.width.max(min_size.width);
@@ -456,10 +463,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_max_inner_size(&self, dimensions: Option<Size>) {
-        let dim = dimensions
-            .unwrap_or(Size::Logical(LogicalSize::new(f64::from(f32::MAX), f64::from(f32::MAX))));
-        let max = dim.to_logical::<f64>(self.scale_factor());
-        let max_size = NSSize::new(max.width, max.height);
+        let max_size = sanitize_content_bound(dimensions, self.scale_factor(), MAX_CONTENT_EXTENT);
         self.window().set_content_max_size(max_size);
         self.clamp_inner_size_if_restored(|mut cur| {
             cur.width = cur.width.min(max_size.width);
@@ -665,11 +669,11 @@ impl RuneWindowDelegate {
                 .screen()
                 .is_none_or(|s| !s.is_equal(Some(new_screen.as_any_object())))
             {
-                let origin = new_screen.frame().origin;
-                // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
-                unsafe {
-                    let (): () = msg_send![self.window(), setFrameOrigin: origin];
-                }
+                let fitted = super::initial_frame::fit_frame_on_screen(
+                    self.window().frame(),
+                    new_screen.frame(),
+                );
+                self.window().set_frame(fitted, false);
             }
         }
 

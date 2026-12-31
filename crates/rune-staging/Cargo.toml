@@ -7,10 +7,14 @@ publish = false
 description = "Per-frame GPU uploads through reused staging memory, shared by Rune's renderers."
 
 [dependencies]
+rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 rune-gpu = { workspace = true, features = ["metal-backend"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rune-gpu = { workspace = true, features = ["dx12-backend"] }
 
 [lints]
 workspace = true

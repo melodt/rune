@@ -304,26 +304,40 @@ fn italic_uses_the_real_face_or_a_synthetic_oblique() {
     }
 }
 
-/// Hebrew, Arabic, Devanagari, Bengali and Thai load their system fonts on first use and
+/// Hebrew, Arabic, Devanagari, Bengali, Tamil, Thai, and Myanmar load their system fonts on first use and
 /// shape with real glyphs; Latin text loads none of them.
 #[test]
 fn scripts_load_their_system_fonts_on_first_use() {
     let mut ts = TextSystem::default();
     ts.layout_rich("Hello, “café” — naïve…", &[], TextStyle::new(13.0, 400.0), 2.0, None);
     assert_eq!(ts.font_state.scripts, 0, "Latin text must not load script fallbacks");
-    let samples = ["שלום עולם", "مرحبا بالعالم", "नमस्ते दुनिया", "ওহে বিশ্ব", "สวัสดีชาวโลก"];
+    let samples: &[(&[u8; 4], &str)] = &[
+        (b"Hebr", "שלום עולם"),
+        (b"Arab", "مرحبا بالعالم"),
+        (b"Deva", "नमस्ते दुनिया"),
+        (b"Beng", "ওহে বিশ্ব"),
+        (b"Taml", "வணக்கம் உலகம்"),
+        (b"Thai", "สวัสดีชาวโลก"),
+        (b"Mymr", "မင်္ဂလာပါ"),
+    ];
     let mut tested = 0usize;
-    for (fonts, sample) in fallback::SCRIPT_FONTS.iter().zip(samples) {
-        assert!(sample.chars().any(|ch| fonts.covers(ch)), "{sample} is not {:?}", fonts.script);
+    for fonts in fallback::SCRIPT_FONTS {
+        let tag = String::from_utf8_lossy(fonts.script);
+        let sample = samples
+            .iter()
+            .find_map(|&(script, text)| (script == fonts.script).then_some(text))
+            .unwrap_or_else(|| panic!("missing sample for SCRIPT_FONTS entry {tag}"));
+        assert!(sample.chars().any(|ch| fonts.covers(ch)), "{sample} is not {tag}");
         if system_font_files(fonts.files).is_empty() {
-            eprintln!("skipping {}: no font installed", String::from_utf8_lossy(fonts.script));
+            eprintln!("skipping {tag}: no font installed");
             continue;
         }
         let glyphs = faces(&mut ts, &format!("a {sample}"), &[], TextStyle::new(13.0, 400.0));
         assert!(glyphs.iter().all(|(_, id)| *id != 0), "tofu in {sample}: {glyphs:?}");
         tested += 1;
-        assert_eq!(ts.font_state.scripts.count_ones() as usize, tested, "{:?} should mark its script bit on first use", fonts.script);
+        assert_eq!(ts.font_state.scripts.count_ones() as usize, tested, "{tag} should mark its script bit on first use");
     }
+    assert_eq!(samples.len(), fallback::SCRIPT_FONTS.len(), "sample list should match SCRIPT_FONTS");
     assert_eq!(ts.font_state.scripts.count_ones() as usize, tested);
 }
 
@@ -594,7 +608,8 @@ fn run_lookups_off_a_grapheme_start_find_nothing() {
 }
 
 /// Both current ("Noto Sans Symbols 2") and legacy ("Noto Sans Symbols2") Noto Symbols 2 family
-/// names match Linux's symbol fallback list and resolve before colour emoji.
+/// names match Linux's monochrome symbol fallback list, while colour emoji is listed separately
+/// in `LINUX_EMOJI_FAMILIES` and stays after them once pushed.
 #[test]
 fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
     use crate::fonts::blob::FontBlob as Blob;
@@ -608,9 +623,16 @@ fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
         collection.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
         assert_eq!(system_fonts::present_families(&collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
     }
-    let pos = |name: &str| system_fonts::LINUX_SYMBOL_FAMILIES.iter().position(|f| *f == name);
-    assert!(pos("Noto Sans Symbols 2") < pos("Noto Color Emoji"));
-    assert!(pos("Noto Sans Symbols2") < pos("Noto Color Emoji"));
+    assert!(!system_fonts::LINUX_SYMBOL_FAMILIES.contains(&"Noto Color Emoji"));
+    assert_eq!(system_fonts::LINUX_EMOJI_FAMILIES, &["Noto Color Emoji"]);
+    let mut ts = TextSystem::empty();
+    ts.font_state.push_symbol_family_for_test("Noto Color Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Noto Sans Symbols 2", false);
+    ts.font_state.push_symbol_family_for_test("Noto Sans Symbols2", false);
+    assert_eq!(
+        ts.font_state.symbol_families,
+        vec!["Noto Sans Symbols 2", "Noto Sans Symbols2", "Noto Color Emoji"],
+    );
 }
 
 /// Linux symbol fallbacks include Noto Sans right after DejaVu Sans so Latin combining marks
@@ -622,7 +644,8 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
-    // Noto-only system (no DejaVu Sans): Noto Sans resolves ahead of symbol and emoji fonts.
+    // Noto-only system (no DejaVu Sans): Noto Sans resolves ahead of symbol fonts, and
+    // Noto Color Emoji is excluded until the separate emoji slot loads it.
     let mut noto_only = Collection::new();
     for family in ["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"] {
         noto_only.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
@@ -630,7 +653,11 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
     let aliases = fonts::aliases::FamilyAliases::default();
     assert_eq!(
         system_fonts::present_families(&noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
-        vec!["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"],
+        vec!["Noto Sans", "Noto Sans Symbols 2"],
+    );
+    assert_eq!(
+        system_fonts::present_families(&noto_only, &aliases, system_fonts::LINUX_EMOJI_FAMILIES),
+        vec!["Noto Color Emoji"],
     );
 
     // When DejaVu Sans is also installed, it stays ahead of Noto Sans.

@@ -141,11 +141,15 @@ impl ActionCommon {
         formatted_shortcut: Option<String>,
     ) -> El {
         let Self { state, aria_disabled, aria_disabled_pressable, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
-        if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
+        let has_help = if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
             e = e.help(t);
-        }
+            true
+        } else {
+            false
+        };
         e = k.disabled_dim_alpha(e, state == State::Disabled || aria_disabled, disabled_alpha);
         // A help text that names an unlabelled icon button isn't read twice as its description.
+        // Leave `description` unset when no tooltip is attached so `El::described_by` still resolves.
         let (a11y_label, description) = match label {
             Some(lbl) => (Some(lbl), help),
             None => (help, None),
@@ -154,22 +158,30 @@ impl ActionCommon {
             && let (Some(on), None, None) = (pressed, expanded, shortcut.as_deref())
         {
             let mut toggle = headless::Toggle::new(on, e)
-                .description(description.unwrap_or_default())
                 .disabled(!enabled)
                 .press_on_return(press_on_return)
                 .with_acts(acts);
+            if let Some(desc) = description {
+                toggle = toggle.description(desc);
+            } else if has_help {
+                toggle = toggle.description("");
+            }
             if let Some(label) = a11y_label {
                 toggle = toggle.label(label);
             }
             return toggle.build();
         }
         let mut btn = headless::Button::new(e)
-            .description(description.unwrap_or_default())
             .disabled(!enabled)
             .aria_disabled(aria_disabled)
             .aria_disabled_pressable(aria_disabled_pressable)
             .press_on_return(press_on_return)
             .with_acts(acts);
+        if let Some(desc) = description {
+            btn = btn.description(desc);
+        } else if has_help {
+            btn = btn.description("");
+        }
         if let Some(label) = a11y_label { btn = btn.label(label); }
         if let Some(shortcut) = shortcut { btn = btn.shortcut(shortcut); }
         if let Some(open) = expanded { btn = btn.expanded(open); }
@@ -378,7 +390,7 @@ impl Button {
         if k.touch_controls() {
             base = base.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
         }
-        let (mut e, ink, icon_c, disabled_alpha) = match self.common.skin.take() {
+        let (mut e, ink, mut icon_c, disabled_alpha, skin_icon_hover, skin_icon_pressed) = match self.common.skin.take() {
             None => {
                 let mut s = BorrowedButtonSkin::for_variant(k, self.variant);
                 if ghost_active {
@@ -388,14 +400,14 @@ impl Button {
                     }
                 }
                 let el = s.paint(k, base, self.common.state, paint_interactive);
-                (el, s.ink, s.icon, s.disabled_opacity)
+                (el, s.ink, s.icon, s.disabled_opacity, None, None)
             }
             Some(SkinOverride::Fixed(mut custom)) => {
                 if ghost_active {
                     custom.fill = custom.pressed;
                 }
                 let el = custom.paint(k, base, self.common.state, paint_interactive);
-                (el, custom.ink, custom.icon, custom.disabled_opacity)
+                (el, custom.ink, custom.icon, custom.disabled_opacity, custom.icon_hover, custom.icon_pressed)
             }
             Some(SkinOverride::With(f)) => {
                 let mut s = BorrowedButtonSkin::for_variant(k, self.variant);
@@ -407,9 +419,22 @@ impl Button {
                 }
                 let s = f(s.into_owned());
                 let el = s.paint(k, base, self.common.state, paint_interactive);
-                (el, s.ink, s.icon, s.disabled_opacity)
+                (el, s.ink, s.icon, s.disabled_opacity, s.icon_hover, s.icon_pressed)
             }
         };
+        if !ghost_active {
+            if self.common.state == State::Hover && let Some(c) = skin_icon_hover {
+                icon_c = c;
+            } else if self.common.state == State::Pressed && let Some(c) = skin_icon_pressed.or(skin_icon_hover) {
+                icon_c = c;
+            }
+        }
+        let live_icon_hover = (self.common.state == State::Rest && interactive && !self.common.aria_disabled && !self.common.is_active())
+            .then(|| skin_icon_hover.filter(|&c| c != icon_c))
+            .flatten();
+        if self.icon.is_some() && live_icon_hover.is_some() {
+            e = e.hover_group_pointer();
+        }
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
         if let Some(lead) = self.leading {
@@ -417,6 +442,7 @@ impl Button {
         }
         if let Some(i) = self.icon {
             let mut ic = icon(i, icon_size).key("icon").color(icon_c).a11y_hidden();
+            if let Some(hi) = live_icon_hover { ic = ic.group_color(hi); }
             if self.mirror_icon_in_rtl { ic = ic.mirror_in_rtl(); }
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);

@@ -12,6 +12,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 use std::alloc::{Layout, alloc as heap_alloc, dealloc as heap_dealloc};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,6 +21,9 @@ use std::rc::Rc;
 use rune::Color;
 use rune::text::{MeasureKey, MeasureVal};
 use rune::tok::Family;
+
+pub(crate) use rune as compat;
+pub(crate) use rune::tls;
 
 #[allow(dead_code)]
 mod canvas;
@@ -43,6 +48,9 @@ mod sequence;
 #[allow(dead_code)]
 #[path = "../../../crates/rune-mermaid/src/sheet.rs"]
 mod sheet;
+#[allow(dead_code)]
+#[path = "../../../crates/rune-alloc/src/sort.rs"]
+mod sort;
 #[allow(dead_code)]
 #[path = "../../../crates/rune-mermaid/src/steady_mem.rs"]
 mod steady_mem;

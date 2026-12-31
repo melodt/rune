@@ -1,18 +1,94 @@
 //! A decoded image's pixels read back as straight RGBA, for a copy to the clipboard or a save.
 use std::borrow::Cow;
-use super::{ColorGamut, Decoded, DecodedSlot, Image};
+use std::fmt;
+use std::iter::FusedIterator;
+use std::sync::Arc;
 use super::mips::{downsample_premul_to_srgb, straight_rgba_for_gamut, straight_rgba_native};
+use super::{ColorGamut, Decoded, Image};
 
 /// Straight-alpha 8-bit RGBA pixels of one decoded frame in its native [`ColorGamut`].
 ///
-/// Returned by [`Image::frame_rgba`] so callers preserve wide-gamut [`ColorGamut::DisplayP3`]
-/// pixels without clipping to sRGB.
+/// Returned by [`Image::frame_rgba`] and [`Image::frames_rgba`] so callers preserve wide-gamut
+/// [`ColorGamut::DisplayP3`] pixels without clipping to sRGB.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameRgba {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
     pub gamut: ColorGamut,
+}
+
+/// Sequential iterator over an [`Image`]'s decoded frames as straight-alpha 8-bit RGBA in its
+/// native [`ColorGamut`], returned by [`Image::frames_rgba`].
+///
+/// Stills yield 1 frame, eager animations read each frame's mip 0 directly, and streamed
+/// animations advance a single caller-owned decoder cursor in O(N) total time without disturbing
+/// live playback state. Dropping or exhausting the iterator releases any codec canvas buffers
+/// immediately.
+pub struct FrameRgbaIter {
+    decoded: Arc<Decoded>,
+    next: usize,
+    total: usize,
+    cursor: Option<crate::animated::StreamRgbaCursor>,
+}
+
+impl fmt::Debug for FrameRgbaIter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameRgbaIter")
+            .field("next", &self.next)
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Iterator for FrameRgbaIter {
+    type Item = FrameRgba;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.total {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        let frame = if index == 0 {
+            decoded_frame0_rgba(&self.decoded)
+        } else {
+            self.decoded
+                .motion
+                .as_deref()
+                .and_then(|motion| motion.next_frame_rgba(index, &mut self.cursor))
+        };
+        let Some((width, height, rgba)) = frame else {
+            self.next = self.total;
+            self.cursor = None;
+            return None;
+        };
+        if self.next >= self.total {
+            self.cursor = None;
+        }
+        Some(FrameRgba { width, height, rgba, gamut: self.decoded.gamut })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.total.saturating_sub(self.next)))
+    }
+}
+
+impl FusedIterator for FrameRgbaIter {}
+
+fn decoded_frame0_rgba(decoded: &Decoded) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(blocks) = decoded.blocks.as_deref() {
+        return blocks.decode_level_straight_rgba(0, decoded.gamut, false);
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+    if let Some(web) = decoded.mips.web_bitmap()
+        && let Some(rgba) = web.read_unmaterialized_straight_rgba()
+    {
+        return Some(rgba);
+    }
+    let mip = decoded.mips.first()?;
+    Some((mip.width, mip.height, straight_rgba_native(&mip.pixels)))
 }
 
 /// Borrowed or owned pixel data ready for off-thread PNG encoding without running
@@ -114,13 +190,8 @@ impl Image {
         if !rune_core::render_used::image_used() {
             return None;
         }
-        match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(decoded) => decoded_to_rgba(decoded),
-            DecodedSlot::GpuOnly(handle) => {
-                let decoded = handle.snapshot()?;
-                decoded_to_rgba(&decoded)
-            }
-        }
+        let decoded = self.current_decoded_arc()?;
+        decoded_to_rgba(&decoded)
     }
 
     /// Number of retained linear-light 2×2 mip levels in this decoded image (`0` while pending,
@@ -132,11 +203,7 @@ impl Image {
     /// [`crate::ImageLimits::with_mips(false)`](crate::ImageLimits::with_mips)). For animated
     /// images, this is the level count of frame 0's mip chain.
     pub fn mip_count(&self) -> usize {
-        match self.decoded_slot().and_then(Result::ok) {
-            Some(DecodedSlot::Retained(d)) => d.mip_count(),
-            Some(DecodedSlot::GpuOnly(h)) => h.snapshot().map_or(0, |d| d.mip_count()),
-            None => 0,
-        }
+        self.current_decoded_arc().map_or(0, |d| d.mip_count())
     }
 
     /// Picks the smallest mip level whose dimensions still cover both axes of `drawn` (in target
@@ -162,10 +229,7 @@ impl Image {
     /// assert_eq!(image.mip_level_for([1.0, 1.0]), Some(4));
     /// ```
     pub fn mip_level_for(&self, drawn: [f32; 2]) -> Option<usize> {
-        match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(decoded) => decoded.select_level(drawn),
-            DecodedSlot::GpuOnly(handle) => handle.snapshot()?.select_level(drawn),
-        }
+        self.current_decoded_arc()?.select_level(drawn)
     }
 
     /// Borrows retained mip `level` zero-copy as `(width, height, bytes)` (`width * height * 4`
@@ -203,17 +267,9 @@ impl Image {
     /// assert_eq!(image.with_mip(2, |_, _, _| ()), None);
     /// ```
     pub fn with_mip<R>(&self, level: usize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
-        match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(decoded) => {
-                let mip = decoded.mips.get(level)?;
-                Some(f(mip.width, mip.height, &mip.pixels))
-            }
-            DecodedSlot::GpuOnly(handle) => {
-                let decoded = handle.snapshot()?;
-                let mip = decoded.mips.get(level)?;
-                Some(f(mip.width, mip.height, &mip.pixels))
-            }
-        }
+        let decoded = self.current_decoded_arc()?;
+        let mip = decoded.mips.get(level)?;
+        Some(f(mip.width, mip.height, &mip.pixels))
     }
 
     /// Reads back mip `level` as straight-alpha sRGB RGBA8 (`width * height * 4` bytes, rows top
@@ -243,13 +299,8 @@ impl Image {
             let mip = decoded.mips.get(level)?;
             Some((mip.width, mip.height, straight_rgba_for_gamut(&mip.pixels, decoded.gamut)))
         };
-        match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(decoded) => decode_mip(decoded),
-            DecodedSlot::GpuOnly(handle) => {
-                let decoded = handle.snapshot()?;
-                decode_mip(&decoded)
-            }
-        }
+        let decoded = self.current_decoded_arc()?;
+        decode_mip(&decoded)
     }
 
     /// Extracts frame `index` as straight-alpha 8-bit RGBA in the image's native [`ColorGamut`]
@@ -266,51 +317,52 @@ impl Image {
     /// (`alpha == 0`) zero RGB.
     ///
     /// Like [`Image::to_rgba`], this is synchronous and may decode on demand for streamed
-    /// animations; call it off the UI thread.
+    /// animations (reusing a bounded sequential readback cursor on `rune-anim` so forward loops
+    /// stay O(N)); call it off the UI thread, or prefer [`Image::frames_rgba`] for deterministic
+    /// cursor cleanup when scanning every frame.
     pub fn frame_rgba(&self, index: usize) -> Option<FrameRgba> {
-        let frame0 = |decoded: &Decoded| -> Option<(u32, u32, Vec<u8>)> {
-            if let Some(blocks) = decoded.blocks.as_deref() {
-                return blocks.decode_level_straight_rgba(0, decoded.gamut, false);
-            }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
-            if let Some(web) = decoded.mips.web_bitmap()
-                && let Some(rgba) = web.read_unmaterialized_straight_rgba()
-            {
-                return Some(rgba);
-            }
-            let mip = decoded.mips.first()?;
-            Some((mip.width, mip.height, straight_rgba_native(&mip.pixels)))
+        let decoded = self.current_decoded_arc()?;
+        let (width, height, rgba) = if index == 0 {
+            decoded_frame0_rgba(&decoded)?
+        } else {
+            decoded
+                .motion
+                .as_deref()?
+                .frame_rgba(&decoded.mips, index)?
         };
-        match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(decoded) => {
-                let (width, height, rgba) = if index == 0 {
-                    frame0(decoded)?
-                } else {
-                    decoded.motion.as_deref()?.frame_rgba(&decoded.mips, index)?
-                };
-                Some(FrameRgba { width, height, rgba, gamut: decoded.gamut })
-            }
-            DecodedSlot::GpuOnly(handle) => {
-                if index != 0 {
-                    return None;
-                }
-                let decoded = handle.snapshot()?;
-                let (width, height, rgba) = frame0(&decoded)?;
-                Some(FrameRgba { width, height, rgba, gamut: decoded.gamut })
-            }
+        Some(FrameRgba {
+            width,
+            height,
+            rgba,
+            gamut: decoded.gamut,
+        })
+    }
+
+    /// Returns a sequential iterator yielding every frame as straight-alpha 8-bit RGBA in the
+    /// image's native [`ColorGamut`], or `None` while decoding, when decoding failed, or after a
+    /// [`crate::ImageLimits::with_gpu_only`] image releases its CPU pixels.
+    ///
+    /// Stills yield 1 frame, eager animations read each frame's mip 0 directly, and streamed
+    /// animations keep one caller-owned decoder cursor (O(N) total) that drops its canvas buffers
+    /// on exhaustion or drop without touching live playback state. Call off the UI thread.
+    pub fn frames_rgba(&self) -> Option<FrameRgbaIter> {
+        let decoded = self.current_decoded_arc()?;
+        let total = match &decoded.motion {
+            Some(motion) => motion.effective_ends().len(),
+            None if decoded.is_non_empty() => 1,
+            None => 0,
+        };
+        if total == 0 {
+            return None;
         }
+        Some(FrameRgbaIter { decoded, next: 0, total, cursor: None })
     }
 
     /// Borrows mip-0 bytes (or straight RGBA for 2x SVGs downsampled to intrinsic size) for
     /// off-thread un-premultiplication and PNG encoding on web.
     #[doc(hidden)]
     pub fn with_copy_pixels<R>(&self, f: impl FnOnce(CopyPixels<'_>) -> R) -> Option<R> {
-        match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(decoded) => with_decoded_copy_pixels(decoded, f),
-            DecodedSlot::GpuOnly(handle) => {
-                let decoded = handle.snapshot()?;
-                with_decoded_copy_pixels(&decoded, f)
-            }
-        }
+        let decoded = self.current_decoded_arc()?;
+        with_decoded_copy_pixels(&decoded, f)
     }
 }

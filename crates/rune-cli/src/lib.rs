@@ -3,6 +3,9 @@
 //! Workspace lints enforce `deny(unsafe_code)` across the crate; only the leaf process-group
 //! signal helpers in `dev::proc` and the Linux `dlopen` probe in `doctor` opt in locally.
 
+pub mod a11y_check;
+#[cfg(test)]
+mod a11y_check_tests;
 pub mod android;
 pub mod args;
 pub mod bundle;
@@ -16,6 +19,9 @@ pub mod dx;
 pub mod external;
 #[cfg(test)]
 mod external_tests;
+pub(crate) mod fs_safe;
+#[cfg(test)]
+mod fs_safe_tests;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
@@ -28,6 +34,7 @@ pub mod pins_sync;
 pub mod preview;
 pub mod replay;
 pub mod split;
+pub mod strip_panics;
 pub mod watch;
 
 use std::ffi::OsString;
@@ -109,15 +116,21 @@ pub fn exit_code_for_error(err: &CliError) -> i32 {
 
 /// Parses `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run(argv: &[String]) -> Result<(), CliError> {
-    run_command(args::parse(argv)?)
+    let os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    run_os(&os)
 }
 
 /// Parses OS-native `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run_os(argv: &[OsString]) -> Result<(), CliError> {
-    run_command(args::parse_os(argv)?)
+    let (cmd, appimage, msix) = args::parse_os_with_extras(argv)?;
+    run_command(cmd, &appimage, &msix)
 }
 
-fn run_command(command: args::Command) -> Result<(), CliError> {
+fn run_command(
+    command: args::Command,
+    appimage: &bundle::AppImageArgs,
+    msix: &bundle::MsixArgs,
+) -> Result<(), CliError> {
     match command {
         args::Command::Help(topic) => match topic.as_deref() {
             None => {
@@ -171,8 +184,9 @@ fn run_command(command: args::Command) -> Result<(), CliError> {
         args::Command::Replay(opts) => replay::run(&opts),
         args::Command::Inspect(cmd) => inspect::run(&cmd),
         args::Command::Android(cmd) => android::run(&cmd),
-        args::Command::Bundle(opts) => bundle::run(&opts),
+        args::Command::Bundle(opts) => bundle::run_with_extras(&opts, appimage, msix),
         args::Command::Split(opts) => split::run(&opts),
+        args::Command::StripPanics(opts) => strip_panics::run(&opts),
         args::Command::External(opts) => external::run(&opts),
     }
 }

@@ -1,6 +1,6 @@
 //! Lightweight `ImageAtlas`, `ImagePage`, and upload-snapshot stubs compiled when `runtime` is off.
 
-use std::collections::HashSet;
+use rune_core::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -56,6 +56,12 @@ pub struct Held {
 }
 
 impl Held {
+    #[doc(hidden)]
+    #[inline]
+    pub fn signature(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn refresh_generation(&mut self, _id: u64, _generation: u64) {}
@@ -449,7 +455,7 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn peek_budgeted_pending_write_rects(
-        &self,
+        &mut self,
         _index: usize,
         _budget_remaining: usize,
         _deferred_uploaded_any: bool,
@@ -514,6 +520,10 @@ impl ImageAtlas {
 
     #[doc(hidden)]
     #[inline]
+    pub fn note_cached_pixels(&mut self, _pixels: &[(Pixels, u64)]) {}
+
+    #[doc(hidden)]
+    #[inline]
     pub fn all_shown_current(&self) -> bool {
         true
     }
@@ -523,6 +533,12 @@ impl ImageAtlas {
         self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
         self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
         false
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_defer_reloads(&mut self) -> bool {
+        self.clear()
     }
 
     #[inline]
@@ -598,6 +614,16 @@ impl ImageAtlas {
         Vec::new()
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_pages_rgba_for_capture(
+        &self,
+        _requests: &[(usize, Vec<[u32; 4]>)],
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        Ok(Vec::new())
+    }
+
     #[inline]
     pub fn invalidate(&mut self) {
         self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
@@ -609,8 +635,12 @@ impl ImageAtlas {
 
     #[doc(hidden)]
     #[inline]
+    pub fn end_overlay_frame(&mut self) {}
+
+    #[doc(hidden)]
+    #[inline]
     pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
-        HashSet::new()
+        Default::default()
     }
 
     #[doc(hidden)]
@@ -662,6 +692,19 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn page_gpu_handle(&self, _index: usize, _device_key: u64) -> Option<GpuImageHandle> {
+        None
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn publish_standalone_page_handle(
+        &self,
+        _index: usize,
+        _device_key: u64,
+        _generation: u64,
+        _alive: std::sync::Weak<std::sync::atomic::AtomicBool>,
+        _handle: GpuImageHandle,
+    ) -> Option<std::sync::Weak<super::gpu::gpu_upload::GpuResidentSlot>> {
         None
     }
 

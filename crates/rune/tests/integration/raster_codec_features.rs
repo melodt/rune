@@ -38,7 +38,7 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
 
     assert!(
         rune_manifest.contains(
-            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"]"#
+            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png", "rune-devtools?/png"]"#
         ),
         "rune `png` feature must forward to text-full, rune-image, rune-text, rune-transfer, and optional dep:rune-codecs"
     );
@@ -52,8 +52,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     );
     for feat in ["jpeg", "gif", "webp", "bmp", "ico", "icc"] {
         assert!(
-            rune_manifest.contains(&format!(r#"{feat} = ["rune-image/{feat}"]"#)),
-            "rune `{feat}` feature must forward to `rune-image/{feat}`"
+            rune_manifest.contains(&format!(r#"{feat} = ["rune-image?/{feat}"]"#)),
+            "rune `{feat}` feature must forward to `rune-image?/{feat}`"
         );
     }
     assert!(
@@ -65,8 +65,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
         "rune-image default must not enable opt-in `jpeg-encode`: {image_default}"
     );
     assert!(
-        rune_manifest.contains(r#"jpeg-encode = ["rune-image/jpeg-encode"]"#),
-        "rune `jpeg-encode` feature must forward to `rune-image/jpeg-encode`"
+        rune_manifest.contains(r#"jpeg-encode = ["rune-image?/jpeg-encode"]"#),
+        "rune `jpeg-encode` feature must forward to `rune-image?/jpeg-encode`"
     );
     assert!(
         rune_default.contains(r#""animated""#),
@@ -79,8 +79,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     assert!(
         rune_manifest
             .lines()
-            .any(|line| line.trim() == r#"animated = ["rune-image/animated"]"#),
-        "rune `animated` feature must forward to `rune-image/animated`"
+            .any(|line| line.trim() == r#"animated = ["rune-image?/animated"]"#),
+        "rune `animated` feature must forward to `rune-image?/animated`"
     );
 
     assert!(
@@ -152,6 +152,14 @@ fn encode_png_rgba8_roundtrips_through_rune_reexport() {
     .collect();
     let png = rune::encode_png_rgba8(2, 2, &rgba).expect("encode PNG RGBA8");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let preserved = rune::image::png_rgba8_with_options(
+        &png,
+        rune::image::PngDecodeOptions::new()
+            .with_color_space_conversion(rune::image::ColorSpaceConversion::None),
+    )
+    .expect("decode PNG RGBA8 via rune::image facade with ColorSpaceConversion::None");
+    assert_eq!(preserved.dimensions(), (2, 2));
+    assert_eq!(preserved.into_raw(), rgba);
     let (info, format) = rune::probe_raster_with_format(&png, rune::ImageLimits::new())
         .expect("probe encoded PNG");
     assert_eq!(format, rune::RasterFormat::Png);
@@ -170,6 +178,30 @@ fn encode_png_rgba8_roundtrips_through_rune_reexport() {
             .expect("cover decode encoded PNG");
         assert_eq!(cover, rgba);
     }
+
+    let tight = rune::ImageLimits::new().with_max_side(1);
+    assert!(
+        rune::image::png_rgba8_with_limits(&png, tight).is_err(),
+        "2x2 PNG must fail under max_side(1)"
+    );
+    let exact = rune::ImageLimits::new()
+        .with_max_side(2)
+        .with_max_pixels(4)
+        .with_max_alloc(16);
+    let decoded = rune::image::png_rgba8_with_limits(&png, exact)
+        .expect("png_rgba8_with_limits through rune::image re-export");
+    assert_eq!(decoded.dimensions(), (2, 2));
+    assert_eq!(decoded.into_raw(), rgba);
+
+    let combined_opts = rune::image::PngDecodeOptions::new()
+        .with_color_space_conversion(rune::image::ColorSpaceConversion::None)
+        .with_limits(exact);
+    assert_eq!(combined_opts.limits(), Some(exact));
+    assert!(rune::image::png_rgba8_with_options(&png, combined_opts.with_limits(tight)).is_err());
+    let combined = rune::image::png_rgba8_with_options(&png, combined_opts)
+        .expect("png_rgba8_with_options with limits and ColorSpaceConversion::None");
+    assert_eq!(combined.dimensions(), (2, 2));
+    assert_eq!(combined.into_raw(), rgba);
 }
 
 #[cfg(not(feature = "png"))]

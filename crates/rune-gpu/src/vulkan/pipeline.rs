@@ -15,13 +15,13 @@ use super::{VulkanError, check_same_device, lock_unpoison};
 use super::descriptors::VulkanPipelineLayout;
 use super::device::VulkanDeviceShared;
 use super::instance::VulkanPhysicalProperties;
+use super::spv_entry::{EntryPointRenames, create_shader_module_for_device, resolve_entry_cstr};
 use super::sync::RetainedObject;
+use crate::builtin_spv::SPIRV_MAGIC;
 use crate::types::{
     BlendState, ColorWrites, CompareFunction, DepthStencilState, LoadOp, MultisampleState,
     PrimitiveState, PrimitiveTopology, StoreOp, TextureFormat, VertexAttribute, VertexStepMode,
 };
-
-const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_MIN_WORDS: usize = 5;
 const VK_PIPELINE_CACHE_HEADER_LEN: usize = 32;
 const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: u32 = 1;
@@ -73,14 +73,11 @@ pub(crate) fn create_raw_shader_module(raw: &vk::Device, spirv: &[u32]) -> Resul
     unsafe { raw.create_shader_module(&info) }.map_err(ShaderError::Vulkan)
 }
 
-struct ScopedShaderModule<'a> {
-    raw_device: &'a vk::Device,
-    module: vk::ShaderModule,
-}
-
+struct ScopedShaderModule<'a> { raw_device: &'a vk::Device, module: vk::ShaderModule, renames: EntryPointRenames }
 impl<'a> ScopedShaderModule<'a> {
-    fn new(raw_device: &'a vk::Device, spirv: &[u32]) -> Result<Self, ShaderError> {
-        Ok(Self { raw_device, module: create_raw_shader_module(raw_device, spirv)? })
+    fn new(shared: &'a VulkanDeviceShared, spirv: &[u32]) -> Result<Self, ShaderError> {
+        let (module, renames) = create_shader_module_for_device(shared, spirv)?;
+        Ok(Self { raw_device: &shared.raw, module, renames })
     }
 }
 
@@ -95,12 +92,13 @@ impl Drop for ScopedShaderModule<'_> {
 pub struct VulkanShaderModule {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     raw: vk::ShaderModule,
+    renames: EntryPointRenames,
 }
 
 impl VulkanShaderModule {
     pub(crate) fn from_spv(shared: &Arc<VulkanDeviceShared>, spirv: &[u32]) -> Result<Self, ShaderError> {
-        let raw = create_raw_shader_module(&shared.raw, spirv)?;
-        Ok(Self { shared: Arc::clone(shared), raw })
+        let (raw, renames) = create_shader_module_for_device(shared, spirv)?;
+        Ok(Self { shared: Arc::clone(shared), raw, renames })
     }
 
     pub(crate) fn from_spv_bytes(shared: &Arc<VulkanDeviceShared>, bytes: &[u8]) -> Result<Self, ShaderError> {
@@ -116,7 +114,10 @@ impl VulkanShaderModule {
         Self::from_spv(shared, &words)
     }
 
+    /// Returns the underlying `VkShaderModule`. On Android Qualcomm Adreno, modules with `>= 2`
+    /// short (`<= 3`-byte) `OpEntryPoint` names may be rewritten; direct callers should use `>= 4` bytes.
     #[must_use] pub const fn raw(&self) -> vk::ShaderModule { self.raw }
+    #[must_use] pub(crate) fn renames(&self) -> &[(String, CString)] { &self.renames }
 }
 
 impl Drop for VulkanShaderModule {
@@ -202,6 +203,7 @@ impl Drop for VulkanPipelineCache {
 pub struct RenderPassKey {
     pub color_attachments: Vec<Option<ColorAttachmentKey>>,
     pub depth_stencil: Option<DepthStencilAttachmentKey>,
+    pub fragment_density_map: Option<vk::Format>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,6 +225,7 @@ pub struct DepthStencilAttachmentKey {
     pub depth_store: u8,
     pub stencil_load: u8,
     pub stencil_store: u8,
+    pub initial_layout: vk::ImageLayout,
 }
 
 pub(crate) fn load_op_code<V>(op: &LoadOp<V>) -> u8 {
@@ -233,16 +236,17 @@ pub(crate) const fn store_op_code(op: StoreOp) -> u8 {
     match op { StoreOp::Store => 0, StoreOp::Discard => 1 }
 }
 
-const fn vk_load_op(code: u8) -> vk::AttachmentLoadOp {
+pub(crate) const fn vk_load_op(code: u8) -> vk::AttachmentLoadOp {
     match code { 0 => vk::AttachmentLoadOp::LOAD, 1 => vk::AttachmentLoadOp::CLEAR, _ => vk::AttachmentLoadOp::DONT_CARE }
 }
 
-const fn vk_store_op(code: u8) -> vk::AttachmentStoreOp {
+pub(crate) const fn vk_store_op(code: u8) -> vk::AttachmentStoreOp {
     match code { 0 => vk::AttachmentStoreOp::STORE, _ => vk::AttachmentStoreOp::DONT_CARE }
 }
 
-pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &RenderPassKey) -> Result<vk::RenderPass, VulkanError> {
-    if let Some(&rp) = lock_unpoison(&shared.render_pass_cache).get(key) { return Ok(rp); }
+pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, cache_key: &(RenderPassKey, u32)) -> Result<vk::RenderPass, VulkanError> {
+    if let Some(&rp) = lock_unpoison(&shared.render_pass_cache).get(cache_key) { return Ok(rp); }
+    let (key, view_mask) = (&cache_key.0, cache_key.1);
     let (mut descriptions, mut color_refs, mut resolve_refs) = (Vec::new(), Vec::new(), Vec::new());
     let mut any_resolve = false;
 
@@ -253,10 +257,12 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
             resolve_refs.push(unused);
             continue;
         };
+        let samples = super::try_sample_count_to_vk(att.samples)
+            .ok_or(VulkanError::InvalidArgument("invalid color attachment sample count"))?;
         let idx = descriptions.len() as u32;
         descriptions.push(vk::AttachmentDescription {
             format: super::texture_format_to_vk(att.format),
-            samples: super::sample_count_to_vk(att.samples),
+            samples,
             load_op: vk_load_op(att.load_op),
             store_op: vk_store_op(att.store_op),
             stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
@@ -286,26 +292,31 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
         }
     }
 
-    let depth_ref = key.depth_stencil.map(|ds| {
-        let idx = descriptions.len() as u32;
-        descriptions.push(vk::AttachmentDescription {
-            format: super::texture_format_to_vk(ds.format),
-            samples: super::sample_count_to_vk(ds.samples),
-            load_op: vk_load_op(ds.depth_load),
-            store_op: vk_store_op(ds.depth_store),
-            stencil_load_op: vk_load_op(ds.stencil_load),
-            stencil_store_op: vk_store_op(ds.stencil_store),
-            initial_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            ..Default::default()
-        });
-        vk::AttachmentReference { attachment: idx, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
-    });
+    let depth_ref = key
+        .depth_stencil
+        .map(|ds| -> Result<vk::AttachmentReference, VulkanError> {
+            let samples = super::try_sample_count_to_vk(ds.samples)
+                .ok_or(VulkanError::InvalidArgument("invalid depth-stencil attachment sample count"))?;
+            let idx = descriptions.len() as u32;
+            descriptions.push(vk::AttachmentDescription {
+                format: super::texture_format_to_vk(ds.format),
+                samples,
+                load_op: vk_load_op(ds.depth_load),
+                store_op: vk_store_op(ds.depth_store),
+                stencil_load_op: vk_load_op(ds.stencil_load),
+                stencil_store_op: vk_store_op(ds.stencil_store),
+                initial_layout: ds.initial_layout,
+                final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                ..Default::default()
+            });
+            Ok(vk::AttachmentReference { attachment: idx, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL })
+        })
+        .transpose()?;
 
     let mut subpass = vk::SubpassDescription {
         pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
         color_attachment_count: color_refs.len() as u32,
-        p_color_attachments: color_refs.as_ptr(),
+        p_color_attachments: if color_refs.is_empty() { core::ptr::null() } else { color_refs.as_ptr() },
         ..Default::default()
     };
     if any_resolve { subpass.p_resolve_attachments = resolve_refs.as_ptr(); }
@@ -315,19 +326,18 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
     let stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
         | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
-    let dep = vk::SubpassDependency {
+    let mut dep = vk::SubpassDependency {
         src_subpass: vk::SUBPASS_EXTERNAL,
         dst_subpass: 0,
         src_stage_mask: stages,
         dst_stage_mask: stages,
-        dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-            | vk::AccessFlags::COLOR_ATTACHMENT_READ
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+        dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
         ..Default::default()
     };
+    let mut fdm_info = super::exports::density_map::prepare_render_pass(shared, key.fragment_density_map, &mut descriptions, &mut dep)?;
     let deps = [dep];
-    let info = vk::RenderPassCreateInfo {
+    let mut info = vk::RenderPassCreateInfo {
         attachment_count: descriptions.len() as u32,
         p_attachments: descriptions.as_ptr(),
         subpass_count: subpasses.len() as u32,
@@ -336,18 +346,20 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
         p_dependencies: deps.as_ptr(),
         ..Default::default()
     };
-    // SAFETY: all slices referenced by `info` remain live across `vkCreateRenderPass`.
-    let created = unsafe { shared.raw.create_render_pass(&info) }
-        .map_err(|e| VulkanError::from_vk("vkCreateRenderPass", e))?;
+    // SAFETY: `info`, any chained `fdm_info`, and all slices stay live across `vkCreateRenderPass` (`subpass_count == 1`).
+    let created = unsafe {
+        if let Some(ref mut fdm) = fdm_info { vk::push_next(&mut info, fdm); }
+        super::multiview::create_render_pass(&shared.raw, &mut info, view_mask)
+    }?;
 
     let mut cache = lock_unpoison(&shared.render_pass_cache);
-    if let Some(&existing) = cache.get(key) {
+    if let Some(&existing) = cache.get(cache_key) {
         drop(cache);
         // SAFETY: duplicate race winner already inserted; destroy unused pass outside lock.
         unsafe { shared.raw.destroy_render_pass(created) };
         return Ok(existing);
     }
-    cache.insert(key.clone(), created);
+    cache.insert(cache_key.clone(), created);
     Ok(created)
 }
 
@@ -386,7 +398,7 @@ pub struct ComputePipelineDesc<'a> {
 pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Pipeline,
-    pub(crate) layout: Arc<VulkanPipelineLayout>,
+    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32, pub(crate) has_color_targets: bool, pub(crate) view_mask: u32, pub(crate) fragment_density_map: Option<vk::Format>,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -414,16 +426,28 @@ impl VulkanRenderPipeline {
     pub(crate) fn from_modules(
         shared: &Arc<VulkanDeviceShared>,
         desc: &RenderPipelineDesc<'_>,
-        vertex_module: vk::ShaderModule,
-        fragment_module: Option<vk::ShaderModule>,
+        multiview_mask: Option<core::num::NonZeroU32>,
+        (vertex_module, vertex_renames): (vk::ShaderModule, &[(String, CString)]),
+        fragment: Option<(vk::ShaderModule, &[(String, CString)])>,
+        fragment_density_map: Option<vk::Format>,
     ) -> Result<Self, VulkanError> {
         check_same_device(shared, &desc.layout.shared)?;
+        let (view_mask, _) = super::multiview::validate_mask(multiview_mask, shared.features, shared.limits.max_multiview_view_count)?;
+        if let Some(fmt) = fragment_density_map { super::exports::density_map::validate_format(shared, fmt)?; }
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
-        if desc.vertex_buffers.len() > shared.limits.max_vertex_buffers as usize { return Err(VulkanError::InvalidArgument("vertex buffer slots exceed max_vertex_buffers")); }
-        if desc.targets.len() > shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color targets exceed max_color_attachments")); }
-
-        let vert_cstr = CString::new(desc.vertex_entry).map_err(|_| ShaderError::InvalidEntryPoint)?;
-        let frag_cstr = desc.fragment_entry.map(CString::new).transpose().map_err(|_| ShaderError::InvalidEntryPoint)?;
+        let caps = super::pipeline_check::RenderPipelineCaps::from_shared(shared);
+        super::pipeline_check::validate_color_targets(desc.targets, &caps)?;
+        super::pipeline_check::validate_primitive_features(&desc.primitive, &caps)?;
+        let raster_samples = super::pipeline_check::validate_multisample_count(
+            desc.multisample.count,
+            desc.targets.iter().any(Option::is_some),
+            desc.depth_stencil.as_ref().map(|d| d.format),
+            caps.pipeline_limits,
+        )?;
+        let validated_vertex = super::pipeline_check::validate_vertex_input(desc.vertex_buffers, &caps)?;
+        let (fragment_module, frag_renames) = fragment.map_or((None, &[][..]), |(m, r)| (Some(m), r));
+        let vert_cstr = resolve_entry_cstr(vertex_renames, desc.vertex_entry)?;
+        let frag_cstr = desc.fragment_entry.map(|e| resolve_entry_cstr(frag_renames, e)).transpose()?;
 
         let mut stages = vec![vk::PipelineShaderStageCreateInfo {
             stage: vk::ShaderStageFlags::VERTEX,
@@ -440,32 +464,12 @@ impl VulkanRenderPipeline {
             });
         }
 
-        let mut bindings = Vec::with_capacity(desc.vertex_buffers.len());
-        let mut attrs = Vec::new();
-        for (slot, vb_opt) in desc.vertex_buffers.iter().enumerate() {
-            let Some(vb) = vb_opt else { continue };
-            bindings.push(vk::VertexInputBindingDescription {
-                binding: slot as u32,
-                stride: vb.array_stride as u32,
-                input_rate: match vb.step_mode {
-                    VertexStepMode::Vertex => vk::VertexInputRate::VERTEX,
-                    VertexStepMode::Instance => vk::VertexInputRate::INSTANCE,
-                },
-            });
-            for attr in vb.attributes {
-                attrs.push(vk::VertexInputAttributeDescription {
-                    location: attr.shader_location,
-                    binding: slot as u32,
-                    format: super::vertex_format_to_vk(attr.format),
-                    offset: attr.offset as u32,
-                });
-            }
-        }
+        let required_vertex_slots = validated_vertex.required_vertex_slots;
         let vertex_input = vk::PipelineVertexInputStateCreateInfo {
-            vertex_binding_description_count: bindings.len() as u32,
-            p_vertex_binding_descriptions: bindings.as_ptr(),
-            vertex_attribute_description_count: attrs.len() as u32,
-            p_vertex_attribute_descriptions: attrs.as_ptr(),
+            vertex_binding_description_count: validated_vertex.bindings.len() as u32,
+            p_vertex_binding_descriptions: validated_vertex.bindings.as_ptr(),
+            vertex_attribute_description_count: validated_vertex.attributes.len() as u32,
+            p_vertex_attribute_descriptions: validated_vertex.attributes.as_ptr(),
             ..Default::default()
         };
 
@@ -496,7 +500,7 @@ impl VulkanRenderPipeline {
 
         let sample_mask = [desc.multisample.mask as u32, (desc.multisample.mask >> 32) as u32];
         let multisample = vk::PipelineMultisampleStateCreateInfo {
-            rasterization_samples: super::sample_count_to_vk(desc.multisample.count),
+            rasterization_samples: raster_samples,
             alpha_to_coverage_enable: vk::Bool32::from(desc.multisample.alpha_to_coverage_enabled),
             p_sample_mask: sample_mask.as_ptr(),
             ..Default::default()
@@ -506,7 +510,7 @@ impl VulkanRenderPipeline {
         let blend_attachments = build_color_blend_attachments(desc.targets, shared.has_independent_blend)?;
         let color_blend = vk::PipelineColorBlendStateCreateInfo {
             attachment_count: blend_attachments.len() as u32,
-            p_attachments: blend_attachments.as_ptr(),
+            p_attachments: if blend_attachments.is_empty() { core::ptr::null() } else { blend_attachments.as_ptr() },
             ..Default::default()
         };
         let dynamic_states = [
@@ -521,17 +525,19 @@ impl VulkanRenderPipeline {
 
         let rp_key = RenderPassKey {
             color_attachments: desc.targets.iter().map(|t_opt| t_opt.as_ref().map(|t| ColorAttachmentKey {
-                format: t.format, samples: desc.multisample.count.max(1), load_op: 0, store_op: 0,
+                format: t.format, samples: desc.multisample.count, load_op: 0, store_op: 0,
                 has_resolve: false,
                 initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             })).collect(),
             depth_stencil: desc.depth_stencil.as_ref().map(|ds| DepthStencilAttachmentKey {
-                format: ds.format, samples: desc.multisample.count.max(1),
+                format: ds.format, samples: desc.multisample.count,
                 depth_load: 0, depth_store: 0, stencil_load: 0, stencil_store: 0,
+                initial_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             }),
+            fragment_density_map,
         };
-        let render_pass = get_or_create_render_pass(shared, &rp_key)?;
+        let render_pass = get_or_create_render_pass(shared, &(rp_key, view_mask))?;
 
         let mut gp_info = vk::GraphicsPipelineCreateInfo {
             stage_count: stages.len() as u32,
@@ -564,7 +570,7 @@ impl VulkanRenderPipeline {
             inner: Arc::new(VulkanRenderPipelineInner {
                 shared: Arc::clone(shared),
                 raw,
-                layout: Arc::clone(desc.layout),
+                layout: Arc::clone(desc.layout), required_vertex_slots, has_color_targets: desc.targets.iter().any(Option::is_some), view_mask, fragment_density_map,
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
@@ -577,9 +583,9 @@ impl VulkanRenderPipeline {
         vertex_spv: &[u32],
         fragment_spv: Option<&[u32]>,
     ) -> Result<Self, VulkanError> {
-        let vert_guard = ScopedShaderModule::new(&shared.raw, vertex_spv)?;
-        let frag_guard = fragment_spv.map(|spv| ScopedShaderModule::new(&shared.raw, spv)).transpose()?;
-        let pipeline = Self::from_modules(shared, desc, vert_guard.module, frag_guard.as_ref().map(|g| g.module))?;
+        let vert_guard = ScopedShaderModule::new(shared, vertex_spv)?;
+        let frag_guard = fragment_spv.map(|spv| ScopedShaderModule::new(shared, spv)).transpose()?;
+        let pipeline = Self::from_modules(shared, desc, None, (vert_guard.module, &vert_guard.renames), frag_guard.as_ref().map(|g| (g.module, g.renames.as_ref())), None)?;
         drop(frag_guard);
         drop(vert_guard);
         Ok(pipeline)
@@ -587,6 +593,7 @@ impl VulkanRenderPipeline {
 
     #[must_use] pub fn raw(&self) -> vk::Pipeline { self.inner.raw }
     #[must_use] pub fn layout(&self) -> &Arc<VulkanPipelineLayout> { &self.inner.layout }
+    #[must_use] pub(crate) fn required_vertex_slots(&self) -> u32 { self.inner.required_vertex_slots }
 }
 
 pub(crate) struct VulkanComputePipelineInner {
@@ -619,11 +626,11 @@ impl VulkanComputePipeline {
     pub(crate) fn from_module(
         shared: &Arc<VulkanDeviceShared>,
         desc: &ComputePipelineDesc<'_>,
-        module: vk::ShaderModule,
+        (module, renames): (vk::ShaderModule, &[(String, CString)]),
     ) -> Result<Self, VulkanError> {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
-        let entry = CString::new(desc.entry_point).map_err(|_| ShaderError::InvalidEntryPoint)?;
+        let entry = resolve_entry_cstr(renames, desc.entry_point)?;
         let stage = vk::PipelineShaderStageCreateInfo {
             stage: vk::ShaderStageFlags::COMPUTE,
             module,
@@ -656,8 +663,8 @@ impl VulkanComputePipeline {
         desc: &ComputePipelineDesc<'_>,
         compute_spv: &[u32],
     ) -> Result<Self, VulkanError> {
-        let guard = ScopedShaderModule::new(&shared.raw, compute_spv)?;
-        let pipeline = Self::from_module(shared, desc, guard.module)?;
+        let guard = ScopedShaderModule::new(shared, compute_spv)?;
+        let pipeline = Self::from_module(shared, desc, (guard.module, &guard.renames))?;
         drop(guard);
         Ok(pipeline)
     }

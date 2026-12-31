@@ -34,6 +34,9 @@ impl Props {
         is_text: bool,
     ) -> Result<(), String> {
         if raw.is_nullish() {
+            if atom.is_rich_only() {
+                return unknown_prop(env, None, atom.as_str());
+            }
             return Ok(());
         }
         match atom {
@@ -221,6 +224,11 @@ impl Props {
                     } else {
                         (x, true)
                     });
+                    if env.scroll_wrap.is_some() {
+                        // Defer `finish` until after children attach so the wrapper encloses the
+                        // populated viewport instead of receiving its children.
+                        self.uncacheable = true;
+                    }
                 }
             }
             Atom::StickBottom => self.stick_bottom = flag(v)?,
@@ -276,6 +284,7 @@ impl Props {
                 with(e, |e| e.dir(dir));
             }
             Atom::Cursor => with_ok(e, string(v).and_then(parse_cursor), El::cursor)?,
+            Atom::Hit => self.hit = flag(v)?,
             Atom::MaxLines => self.max_lines = Some(non_neg_int(pname, v)?),
             Atom::Matched => {
                 let s = string(v)?;
@@ -373,7 +382,13 @@ impl Props {
             | Atom::RowKey
             | Atom::RowVersions
             | Atom::OnVisibleRows
-            | Atom::ScrollToIndex => {
+            | Atom::ScrollToIndex
+            | Atom::Text
+            | Atom::Bold
+            | Atom::Italic
+            | Atom::Underline
+            | Atom::Strike
+            | Atom::Href => {
                 unknown_prop(env, None, pname)?;
             }
         }

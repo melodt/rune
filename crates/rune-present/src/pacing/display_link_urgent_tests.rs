@@ -219,8 +219,10 @@ fn display_link_normalizes_zero_and_handles_max_period() {
         Duration::MAX,
         true,
     ));
-    max.note_submitted(1, t1, Duration::from_millis(1));
-    max.note_presented(1, Some(t2));
+    for seq in 1..=u64::from(crate::pacing::drain::FLOOR_LOWER_CONFIRM_FRAMES) {
+        max.note_submitted(seq, t1, Duration::from_millis(1));
+        max.note_presented(seq, Some(t2));
+    }
     assert_eq!(max.drain().phase(), DrainPhase::default());
     assert_eq!(max.drain().min_seen_lag(), Some(Duration::from_millis(16)));
     let mut drain = PresentDrain::new();
@@ -252,4 +254,48 @@ fn ios_target_pacer_guards_invalid_and_large_targets() {
         huge.target,
         t0 + Duration::from_secs_f64(MAX_TARGET_LEAD_SECS)
     );
+}
+
+#[test]
+fn momentum_glide_defers_pending_drain_skip_until_cleared() {
+    let period = Duration::from_nanos(8_333_333);
+    let t0 = rune_core::time::now() + Duration::from_secs(1);
+    let mut core = DisplayLinkCore::new(period);
+    let _ = core.start();
+
+    // Claim and submit two consecutive fast late frames to arm `PendingSkip`.
+    for seq in 1..=2u64 {
+        let now = t0 + period * (seq as u32 - 1);
+        let target = t0 + period * seq as u32;
+        assert_eq!(core.claim(Some(target), now), Opportunity::Tick(target));
+        core.note_submitted(seq, target, Duration::from_millis(1));
+        core.presented(now + Duration::from_millis(1));
+        core.note_presented(seq, Some(target + period));
+    }
+    assert!(matches!(core.drain().phase(), DrainPhase::PendingSkip { .. }));
+
+    // While a paced momentum glide is active, the next tick draws and keeps `PendingSkip` armed.
+    core.set_momentum_glide(true);
+    let now3 = t0 + period * 2;
+    let target3 = t0 + period * 3;
+    assert_eq!(
+        core.claim_with_skip(Some(target3), false, now3),
+        (Opportunity::Tick(target3), None)
+    );
+    assert!(matches!(core.drain().phase(), DrainPhase::PendingSkip { .. }));
+    core.presented(now3 + Duration::from_millis(1));
+
+    // Once the glide ends, `PresentDrain` resumes and skips the next tick to drain the backlog.
+    core.set_momentum_glide(false);
+    let now4 = t0 + period * 3;
+    let target4 = t0 + period * 4;
+    assert_eq!(
+        core.claim_with_skip(Some(target4), false, now4),
+        (Opportunity::Wait, Some(PacingSkip::Drain))
+    );
+
+    // `stop()` also clears `momentum_glide`.
+    core.set_momentum_glide(true);
+    let _ = core.stop();
+    assert!(!core.momentum_glide);
 }

@@ -315,6 +315,66 @@ fn emphasis_nesting_and_intraword_rules() {
 }
 
 #[test]
+fn autolinks_inside_links_do_not_nest() {
+    fn assert_no_nested_links(src: &str) -> Vec<Event<'_>> {
+        let evs = events_only(src, Options::empty());
+        let mut depth = 0usize;
+        for ev in &evs {
+            match ev {
+                Event::Start(Tag::Link { .. }) => {
+                    assert_eq!(depth, 0, "nested Tag::Link in {src:?}: {evs:?}");
+                    depth += 1;
+                }
+                Event::End(TagEnd::Link) => depth -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0);
+        evs
+    }
+
+    // URI and email autolinks invalidate enclosing link brackets (CommonMark §6.3).
+    let uri = assert_no_nested_links("[foo <https://example.com>](/url)");
+    let uri_links: Vec<_> = uri
+        .iter()
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link { link_type, dest_url, .. }) => Some((*link_type, dest_url.as_ref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uri_links, [(LinkType::Autolink, "https://example.com")]);
+
+    let email = assert_no_nested_links("[foo <a@b.com>](/url)");
+    let email_links: Vec<_> = email
+        .iter()
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link { link_type, dest_url, .. }) => Some((*link_type, dest_url.as_ref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(email_links, [(LinkType::Email, "a@b.com")]);
+
+    // Images may still contain autolinks (CommonMark §6.4).
+    let img = assert_no_nested_links("![alt <https://example.com>](/img.png)");
+    assert!(img.iter().any(|e| matches!(e, Event::Start(Tag::Image { dest_url, .. }) if dest_url == "/img.png")));
+    assert!(img.iter().any(|e| matches!(e, Event::Start(Tag::Link { dest_url, .. }) if dest_url == "https://example.com")));
+
+    // A link wrapping an image that contains an autolink stays flat (no nested Tag::Link).
+    let wrapped = assert_no_nested_links("[foo ![bar <https://example.com>](/img.png)](/url)");
+    assert!(wrapped.iter().any(|e| matches!(e, Event::Start(Tag::Image { dest_url, .. }) if dest_url == "/img.png")));
+    assert_eq!(
+        wrapped
+            .iter()
+            .filter_map(|e| match e {
+                Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["https://example.com"]
+    );
+}
+
+#[test]
 fn entities_escapes_breaks_code_spans_and_math() {
     let src = "&amp; &lt; &gt; &quot; &copy; &mdash; &#123; &#x1F600; &#0; &#xD800; &nope;";
     let text = plain_text(&events_only(src, Options::empty()));
@@ -787,4 +847,68 @@ fn table_rejects_columns_past_1024_and_type7_accepts_closing_pre() {
     assert!(!events_only("para\n</pre>\n", Options::empty())
         .iter()
         .any(|e| matches!(e, Event::Start(Tag::HtmlBlock))));
+}
+
+#[test]
+fn strikethrough_double_tilde_keeps_single_tildes_literal() {
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::STRIKETHROUGH_DOUBLE_TILDE;
+
+    assert_eq!(
+        events_only(
+            "Items 1~5 are fine. Check **real footage 1~2 clips** before release.",
+            opts,
+        ),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Text(Cow::Borrowed("Items 1~5 are fine. Check ")),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("real footage 1~2 clips")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed(" before release.")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    assert_eq!(
+        events_only("~one~", opts),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Text(Cow::Borrowed("~one~")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    assert_eq!(
+        events_only("~one~ and ~~two~~ and ~~~three~~~", opts),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Text(Cow::Borrowed("~one~ and ")),
+            Event::Start(Tag::Strikethrough),
+            Event::Text(Cow::Borrowed("two")),
+            Event::End(TagEnd::Strikethrough),
+            Event::Text(Cow::Borrowed(" and ~~~three~~~")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    assert_eq!(
+        events_only("**real ~~1~2~~ clips**", opts),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("real ")),
+            Event::Start(Tag::Strikethrough),
+            Event::Text(Cow::Borrowed("1~2")),
+            Event::End(TagEnd::Strikethrough),
+            Event::Text(Cow::Borrowed(" clips")),
+            Event::End(TagEnd::Strong),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    // Modifier alone does not enable strikethrough; Options::all() keeps single-tilde parity.
+    let mod_only = events_only("~~two~~", Options::STRIKETHROUGH_DOUBLE_TILDE);
+    assert!(!mod_only.iter().any(|e| matches!(e, Event::Start(Tag::Strikethrough))));
+    let all = events_only("~one~", Options::all());
+    assert!(all.iter().any(|e| matches!(e, Event::Start(Tag::Strikethrough))));
 }

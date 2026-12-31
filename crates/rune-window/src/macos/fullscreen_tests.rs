@@ -122,6 +122,14 @@ const MAIN_THREAD_TESTS: &[MainThreadTest] = &[
         concat!(module_path!(), "::exclusive_fullscreen_preserves_shield_level_and_restores_window_level"),
         exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main,
     ),
+    (
+        concat!(module_path!(), "::initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed"),
+        initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed_on_main,
+    ),
+    (
+        concat!(module_path!(), "::initial_borderless_fullscreen_preserves_requested_frame"),
+        initial_borderless_fullscreen_preserves_requested_frame_on_main,
+    ),
 ];
 
 fn test_key_matches(key: &str, name: &str) -> bool {
@@ -500,4 +508,362 @@ fn exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main
     assert!(delegate.state().fullscreen.borrow().is_none());
     assert!(delegate.state().pending_fullscreen.borrow().is_none());
     assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnBottom));
+}
+
+#[test]
+fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
+    use super::window::{MAX_CONTENT_EXTENT, clamp_initial_content_size, sanitize_content_bound};
+    use crate::dpi::{LogicalSize, PhysicalSize, Size};
+
+    // Exact #9471 repro: 420x300 clamped up to default 420x400 min size.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(420.0, 300.0),
+            Some(Size::Logical(LogicalSize::new(420.0, 400.0))),
+            None,
+            false,
+        ),
+        NSSize::new(420.0, 400.0),
+    );
+    // Above max on both axes.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(1200.0, 900.0),
+            None,
+            Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
+            false,
+        ),
+        NSSize::new(800.0, 600.0),
+    );
+    // Both min and max applied per axis.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(300.0, 900.0),
+            Some(Size::Logical(LogicalSize::new(420.0, 400.0))),
+            Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
+            false,
+        ),
+        NSSize::new(420.0, 600.0),
+    );
+    // `min > max` follows `set_min_inner_size` then `set_max_inner_size` (max wins).
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(450.0, 450.0),
+            Some(Size::Logical(LogicalSize::new(600.0, 600.0))),
+            Some(Size::Logical(LogicalSize::new(500.0, 400.0))),
+            false,
+        ),
+        NSSize::new(500.0, 400.0),
+    );
+    // PhysicalSize bounds (alone or mixed with Logical) are deferred to `RuneWindowDelegate::new`
+    // so they are never converted with a mismatched main-screen scale.
+    for (min, max) in [
+        (
+            Some(Size::Physical(PhysicalSize::new(840, 800))),
+            Some(Size::Physical(PhysicalSize::new(1600, 1200))),
+        ),
+        (
+            Some(Size::Physical(PhysicalSize::new(840, 800))),
+            Some(Size::Logical(LogicalSize::new(300.0, 200.0))),
+        ),
+        (
+            Some(Size::Logical(LogicalSize::new(600.0, 600.0))),
+            Some(Size::Physical(PhysicalSize::new(1000, 900))),
+        ),
+    ] {
+        assert_eq!(
+            clamp_initial_content_size(NSSize::new(420.0, 300.0), min, max, false),
+            NSSize::new(420.0, 300.0),
+        );
+    }
+    // Maximized launch skips min/max clamping (matching `clamp_inner_size_if_restored`).
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(420.0, 300.0),
+            Some(Size::Logical(LogicalSize::new(600.0, 500.0))),
+            Some(Size::Logical(LogicalSize::new(300.0, 200.0))),
+            true,
+        ),
+        NSSize::new(420.0, 300.0),
+    );
+    // Non-finite / negative size axes become 0.0; non-finite / negative bounds fall back per axis.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(f64::NAN, -10.0),
+            Some(Size::Logical(LogicalSize::new(-5.0, f64::INFINITY))),
+            Some(Size::Logical(LogicalSize::new(f64::NAN, -1.0))),
+            false,
+        ),
+        NSSize::new(0.0, 0.0),
+    );
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(300.0, 300.0),
+            Some(Size::Logical(LogicalSize::new(420.0, f64::NAN))),
+            Some(Size::Logical(LogicalSize::new(-1.0, 250.0))),
+            false,
+        ),
+        NSSize::new(420.0, 250.0),
+    );
+
+    // `sanitize_content_bound` replaces `None` and invalid axes with `fallback`, and converts
+    // `PhysicalSize` using a valid positive scale (falling back to 1.0 otherwise).
+    assert_eq!(sanitize_content_bound(None, 2.0, 0.0), NSSize::new(0.0, 0.0));
+    assert_eq!(
+        sanitize_content_bound(None, 2.0, MAX_CONTENT_EXTENT),
+        NSSize::new(MAX_CONTENT_EXTENT, MAX_CONTENT_EXTENT),
+    );
+    assert_eq!(
+        sanitize_content_bound(Some(Size::Physical(PhysicalSize::new(840, 800))), 2.0, 0.0),
+        NSSize::new(420.0, 400.0),
+    );
+    assert_eq!(
+        sanitize_content_bound(Some(Size::Physical(PhysicalSize::new(840, 800))), 0.0, 0.0),
+        NSSize::new(840.0, 800.0),
+    );
+    assert_eq!(
+        sanitize_content_bound(
+            Some(Size::Logical(LogicalSize::new(f64::NAN, 400.0))),
+            1.0,
+            0.0,
+        ),
+        NSSize::new(0.0, 400.0),
+    );
+    assert_eq!(
+        sanitize_content_bound(
+            Some(Size::Logical(LogicalSize::new(500.0, f64::INFINITY))),
+            1.0,
+            MAX_CONTENT_EXTENT,
+        ),
+        NSSize::new(500.0, MAX_CONTENT_EXTENT),
+    );
+}
+
+#[test]
+fn initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed() {
+    run_on_appkit_main();
+}
+
+fn initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed_on_main(
+    mtm: super::MainThreadMarker,
+) {
+    use crate::dpi::{LogicalSize, Size};
+    use crate::window::WindowAttributes;
+
+    let mut min_attrs = WindowAttributes::default();
+    min_attrs.visible = false;
+    min_attrs.inner_size = Some(Size::Logical(LogicalSize::new(420.0, 300.0)));
+    min_attrs.min_inner_size = Some(Size::Logical(LogicalSize::new(420.0, 400.0)));
+    let min_guard = TestWindowGuard::new(mtm, min_attrs);
+    let min_content = min_guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(min_guard.delegate.window().frame())
+        .size;
+    assert_eq!(min_content, NSSize::new(420.0, 400.0));
+    let view = min_guard.delegate.view();
+    assert!(view.view_state().observing_frame.get());
+    // Calling `begin_frame_observations` again is a safe no-op.
+    view.begin_frame_observations();
+    assert!(view.view_state().observing_frame.get());
+
+    let mut max_attrs = WindowAttributes::default();
+    max_attrs.visible = false;
+    max_attrs.inner_size = Some(Size::Logical(LogicalSize::new(900.0, 700.0)));
+    max_attrs.max_inner_size = Some(Size::Logical(LogicalSize::new(500.0, 450.0)));
+    let max_guard = TestWindowGuard::new(mtm, max_attrs);
+    let max_content = max_guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(max_guard.delegate.window().frame())
+        .size;
+    assert_eq!(max_content, NSSize::new(500.0, 450.0));
+    assert!(max_guard.delegate.view().view_state().observing_frame.get());
+
+    // Deferred `Size::Physical` bound clamps against the attached window's live scale factor,
+    // and non-finite/negative bound axes fall back without corrupting content size.
+    let live_scale = min_guard.delegate.scale_factor();
+    let mut phys_attrs = WindowAttributes::default();
+    phys_attrs.visible = false;
+    phys_attrs.inner_size = Some(Size::Logical(LogicalSize::new(300.0, 300.0)));
+    phys_attrs.min_inner_size = Some(Size::Physical(crate::dpi::PhysicalSize::new(
+        (460.0 * live_scale).round() as u32,
+        (420.0 * live_scale).round() as u32,
+    )));
+    phys_attrs.max_inner_size = Some(Size::Logical(LogicalSize::new(f64::NAN, -1.0)));
+    let phys_guard = TestWindowGuard::new(mtm, phys_attrs);
+    let phys_content = phys_guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(phys_guard.delegate.window().frame())
+        .size;
+    assert_eq!(phys_content, NSSize::new(460.0, 420.0));
+    assert!(phys_guard.delegate.view().view_state().observing_frame.get());
+}
+
+#[test]
+fn initial_borderless_fullscreen_preserves_requested_frame() {
+    run_on_appkit_main();
+}
+
+#[allow(unsafe_code)]
+fn initial_borderless_fullscreen_preserves_requested_frame_on_main(mtm: super::MainThreadMarker) {
+    use rune_objc::app_kit::NSScreen;
+
+    use crate::dpi::{LogicalPosition, LogicalSize, Position, Size};
+    use crate::window::{Fullscreen, WindowAttributes};
+
+    // SAFETY: `mtm` proves main-thread execution.
+    let Some(main) = (unsafe { NSScreen::main_screen() }) else {
+        return;
+    };
+    let main_frame = main.frame();
+    if main_frame.size.width < 600.0 || main_frame.size.height < 500.0 {
+        return;
+    }
+    let top_left = super::monitor::flip_window_screen_coordinates(main_frame);
+    let mut attrs = WindowAttributes::default();
+    attrs.visible = false;
+    attrs.position = Some(Position::Logical(LogicalPosition::new(top_left.x + 80.0, top_left.y + 80.0)));
+    attrs.inner_size = Some(Size::Logical(LogicalSize::new(420.0, 320.0)));
+    attrs.fullscreen = Some(Fullscreen::Borderless(None));
+    let guard = TestWindowGuard::new(mtm, attrs);
+    let content = guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(guard.delegate.window().frame());
+    assert_eq!(content.size, NSSize::new(420.0, 320.0));
+    assert_eq!(
+        guard.delegate.state().pending_fullscreen.borrow().as_ref(),
+        Some(&Fullscreen::Borderless(None)),
+    );
+}
+
+#[test]
+fn resolve_initial_frame_places_borderless_fullscreen_on_saved_secondary_monitor() {
+    use super::initial_frame::{ScreenSnapshot, resolve_initial_frame};
+    use crate::dpi::{LogicalPosition, LogicalSize, PhysicalSize, Position, Size};
+    use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId};
+    use crate::window::{Fullscreen, WindowAttributes};
+
+    // Primary 2x (1512x982) at AppKit (0, 0); secondary 1x (1920x1080) to the right, top-aligned
+    // (AppKit y = 982 - 1080 = -98); tertiary 2x (1440x900) to the left and above
+    // (top-left (-1440, -200) -> AppKit y = 982 - 900 - (-200) = 282).
+    let main_h = 982.0;
+    let primary = ScreenSnapshot { frame: rect(0.0, 0.0, 1512.0, 982.0), scale: 2.0 };
+    let right_1x = ScreenSnapshot { frame: rect(1512.0, -98.0, 1920.0, 1080.0), scale: 1.0 };
+    let left_above = ScreenSnapshot { frame: rect(-1440.0, 282.0, 1440.0, 900.0), scale: 2.0 };
+    let screens = [primary, right_1x, left_above];
+
+    // 1. Secondary 1x monitor with mixed DPI (Logical position + Physical size): must use 1.0 scale
+    //    and stay on `right_1x`, preserving the restored frame instead of `primary.frame`.
+    let mut attrs = WindowAttributes::default();
+    attrs.position = Some(Position::Logical(LogicalPosition::new(1600.0, 100.0)));
+    attrs.inner_size = Some(Size::Physical(PhysicalSize::new(1280, 800)));
+    attrs.fullscreen = Some(Fullscreen::Borderless(None));
+    let out = resolve_initial_frame(&attrs, None, Some(primary), &screens, main_h);
+    assert!(out.is_fullscreen);
+    assert!(!out.should_center);
+    assert_eq!(out.frame, rect(1600.0, 82.0, 1280.0, 800.0));
+
+    // 2. Negative X/Y monitor with different height.
+    attrs.position = Some(Position::Logical(LogicalPosition::new(-1200.0, -100.0)));
+    attrs.inner_size = Some(Size::Logical(LogicalSize::new(900.0, 600.0)));
+    let out = resolve_initial_frame(&attrs, None, Some(primary), &screens, main_h);
+    assert_eq!(out.frame, rect(-1200.0, 482.0, 900.0, 600.0));
+
+    // 3. Straddling boundary (mostly on `right_1x`): picks `right_1x` and clamps wholly inside it.
+    attrs.position = Some(Position::Logical(LogicalPosition::new(1400.0, 50.0)));
+    attrs.inner_size = Some(Size::Logical(LogicalSize::new(1000.0, 700.0)));
+    let out = resolve_initial_frame(&attrs, None, Some(primary), &screens, main_h);
+    assert_eq!(out.frame, rect(1512.0, 232.0, 1000.0, 700.0));
+
+    // 4. Completely off-screen (disconnected monitor): falls back to `main_screen.frame`.
+    attrs.position = Some(Position::Logical(LogicalPosition::new(9000.0, 9000.0)));
+    let out = resolve_initial_frame(&attrs, None, Some(primary), &screens, main_h);
+    assert_eq!(out.frame, primary.frame);
+    assert!(!out.should_center);
+
+    // 5. Explicit `Borderless(Some(mon))` with no position uses target frame without centering.
+    let mon = MonitorHandle::new(MonitorInfo {
+        name: Some("Right".into()),
+        size: PhysicalSize::new(1920, 1080),
+        position: PhysicalPosition::new(1512, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::MacOS { display_id: 2 },
+        video_modes: vec![],
+    });
+    attrs.position = None;
+    attrs.fullscreen = Some(Fullscreen::Borderless(Some(mon.clone())));
+    let out = resolve_initial_frame(&attrs, Some(right_1x), Some(primary), &screens, main_h);
+    assert_eq!(out.frame, right_1x.frame);
+    assert!(!out.should_center);
+
+    // 6. Explicit `Borderless(Some(mon))` with stale position on `primary` still targets `right_1x`.
+    attrs.position = Some(Position::Logical(LogicalPosition::new(100.0, 100.0)));
+    let out = resolve_initial_frame(&attrs, Some(right_1x), Some(primary), &screens, main_h);
+    assert_eq!(out.frame, right_1x.frame);
+
+    // 7. Explicit `Borderless(Some(mon))` with saved position on `right_1x` keeps restored frame.
+    attrs.position = Some(Position::Logical(LogicalPosition::new(1600.0, 100.0)));
+    attrs.inner_size = Some(Size::Physical(PhysicalSize::new(1280, 800)));
+    let out = resolve_initial_frame(&attrs, Some(right_1x), Some(primary), &screens, main_h);
+    assert_eq!(out.frame, rect(1600.0, 82.0, 1280.0, 800.0));
+
+    // 8. `Borderless(None)` with no position uses `main_screen.frame` without centering.
+    attrs.position = None;
+    attrs.fullscreen = Some(Fullscreen::Borderless(None));
+    let out = resolve_initial_frame(&attrs, None, Some(primary), &screens, main_h);
+    assert_eq!(out.frame, primary.frame);
+    assert!(!out.should_center);
+}
+
+#[test]
+fn fit_frame_on_screen_and_sync_borderless_monitor_handle_moves() {
+    use super::initial_frame::{fit_frame_on_screen, sync_borderless_fullscreen_monitor};
+    use crate::dpi::PhysicalSize;
+    use crate::monitor::{
+        MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeHandle, VideoModeInfo,
+    };
+    use crate::window::Fullscreen;
+
+    // Moving a 3440x1440 window onto a smaller 1440x900 negative-X screen must clamp wholly inside
+    // the target screen so `NSWindow.screen` resolves to the target before `toggleFullScreen:`.
+    let target = rect(-1440.0, 0.0, 1440.0, 900.0);
+    assert_eq!(fit_frame_on_screen(rect(0.0, 0.0, 3440.0, 1440.0), target), target);
+
+    let make_mon = |id| {
+        MonitorHandle::new(MonitorInfo {
+            name: None,
+            size: PhysicalSize::new(1920, 1080),
+            position: PhysicalPosition::new(0, 0),
+            scale_factor: 1.0,
+            refresh_rate_millihertz: Some(60_000),
+            native_id: MonitorNativeId::MacOS { display_id: id },
+            video_modes: vec![],
+        })
+    };
+    let (m1, m2) = (make_mon(1), make_mon(2));
+    let mut slot = Some(Fullscreen::Borderless(Some(m1.clone())));
+    // Ignored mid-transition or when not actually in native fullscreen.
+    sync_borderless_fullscreen_monitor(&mut slot, true, true, Some(m2.clone()));
+    assert_eq!(slot, Some(Fullscreen::Borderless(Some(m1.clone()))));
+    sync_borderless_fullscreen_monitor(&mut slot, false, false, Some(m2.clone()));
+    assert_eq!(slot, Some(Fullscreen::Borderless(Some(m1.clone()))));
+    // Updated once settled in fullscreen (e.g. Mission Control Space drag).
+    sync_borderless_fullscreen_monitor(&mut slot, false, true, Some(m2.clone()));
+    assert_eq!(slot, Some(Fullscreen::Borderless(Some(m2.clone()))));
+
+    let mode = VideoModeHandle::new(
+        m1,
+        VideoModeInfo {
+            size: PhysicalSize::new(1920, 1080),
+            bit_depth: 32,
+            refresh_rate_millihertz: 60_000,
+        },
+    );
+    let mut exclusive = Some(Fullscreen::Exclusive(mode.clone()));
+    sync_borderless_fullscreen_monitor(&mut exclusive, false, true, Some(m2));
+    assert_eq!(exclusive, Some(Fullscreen::Exclusive(mode)));
 }

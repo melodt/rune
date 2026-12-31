@@ -9,7 +9,7 @@ use super::drag::{
     rect_height, rect_width, split_map,
 };
 use super::{DEFAULT_LABEL, HandleCfg, HandleOverlay, MinApplies, SplitAxis, SplitPane, drawn_ratio, is_overlay_span};
-use crate::Kit;
+use crate::{FocusRingMetrics, Kit};
 
 impl SplitPane {
     /// Builds the split layout element using semantic tokens from `k`.
@@ -166,8 +166,8 @@ impl SplitPane {
             .transition(Transition::none());
         if let Some(help) = self.help { handle = handle.help(help); }
         handle = match axis {
-            SplitAxis::Horizontal => handle.pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)),
-            SplitAxis::Vertical => handle.pin(Some(0.0), Some(-pad), Some(0.0), Some(-pad)),
+            SplitAxis::Horizontal => handle.pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)).hit_slop_xy(self.handle_hit_slop, 0.0),
+            SplitAxis::Vertical => handle.pin(Some(0.0), Some(-pad), Some(0.0), Some(-pad)).hit_slop_xy(0.0, self.handle_hit_slop),
         };
         if disabled {
             handle = handle.disabled(true).focusable(false);
@@ -179,7 +179,12 @@ impl SplitPane {
                 handle = k.apply_hover_motion(handle.hover_group());
             }
             if let Some(bind) = self.bind_change { handle = bind(handle, cfg, Rc::clone(&drag_cell), measured); }
-            handle = if self.tab_stop { handle.focusable(true).focus_ring(2.0, -2.0, k.c.border_focus) } else { handle.focusable(false) };
+            handle = if self.tab_stop {
+                let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+                handle.focusable(true).focus_ring(fr.width, fr.offset, k.c.border_focus)
+            } else {
+                handle.focusable(false)
+            };
         }
         if let Some(overlay) = self.handle_overlay {
             let overlay_el = match overlay {

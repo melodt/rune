@@ -74,6 +74,8 @@ impl<S: 'static> Runtime<S> {
         /// default). Contrast with [`Self::reduced_motion`], which returns the effective committed
         /// value after any per-commit [`Cx::reduced_motion`](crate::Cx::reduced_motion) override.
         pub fn system_reduced_motion() -> bool;
+        /// Host natural scrolling preference ([`Cx::natural_scrolling`]; `None` by default).
+        pub fn natural_scrolling() -> Option<bool>;
         /// Effective reduced-motion flag from the last commit (`false` by default).
         ///
         /// Each commit seeds this from [`Self::system_reduced_motion`], applies any
@@ -131,6 +133,8 @@ impl<S: 'static> Runtime<S> {
         pub fn family_features(family: impl AsRef<str>) -> &[([u8; 4], u16)];
         /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
         pub fn srgb_blend() -> bool;
+        /// Whether element-local TPDF dithering is enabled on 8-bit render targets (`true` by default).
+        pub fn dither() -> bool;
         /// Requested wide-color drawable depth ([`crate::WideColorDepth::Float16`] by default).
         pub fn wide_color_depth() -> crate::WideColorDepth;
         /// Whether animated raster images drawn in this runtime are currently paused (`false` by
@@ -155,6 +159,9 @@ impl<S: 'static> Runtime<S> {
         pub fn reveal_fps() -> f32;
         pub fn fade_stops() -> [f32; 2];
         pub fn font_smoothing() -> crate::FontSmoothing;
+        /// Active numeric text raster tuning overrides layered on top of
+        /// [`Self::font_smoothing`].
+        pub fn text_tuning() -> crate::text::TextTuning;
         /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
         /// outlines (`true` by default; `false` on low-fill-rate GPUs).
         pub fn outline_gliding() -> bool;
@@ -229,7 +236,7 @@ impl<S: 'static> Runtime<S> {
         pub fn set_window_key(key: Option<&str>);
         /// Sets what [`Cx::current_url`] and [`Self::current_url`] report in headless tests
         /// without invoking [`App::on_url_change`](crate::App::on_url_change), marking the view
-        /// and its memos dirty when it changes. Empty strings normalize to `None`.
+        /// and any memos that read it dirty when it changes. Empty strings normalize to `None`.
         pub fn set_current_url(url: Option<&str>);
         /// Sets the host dark-mode preference reflected in [`Self::env`] and
         /// [`Cx::system_dark`](crate::Cx::system_dark), marking the view dirty when it changes.
@@ -344,6 +351,9 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         pub fn set_window_backdrop_supported(backdrop: crate::WindowBackdrop, supported: bool);
+        /// Sets what [`Cx::native_view_under_supported`] reports in headless tests, marking the
+        /// view, its memos, and the next paint dirty when it changes. Defaults to `false`.
+        pub fn set_native_view_under_supported(supported: bool);
         /// Sets what [`Cx::renderer_kind`] reports for headless tests, marking the view and its
         /// memos dirty when it changes. Defaults to [`RendererKind::Gpu`](crate::RendererKind::Gpu).
         ///
@@ -424,6 +434,8 @@ impl<S: 'static> Runtime<S> {
         /// [`Self::frame`] (unless the view overrides it with
         /// [`Cx::reduced_motion`](crate::Cx::reduced_motion)).
         pub fn set_system_reduced_motion(reduced: bool);
+        /// Sets what [`Cx::natural_scrolling`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_natural_scrolling(enabled: Option<bool>);
         pub fn set_system_text_scale(scale: f32);
         /// Overrides the 12/24-hour clock preference reported by [`Cx::system_hour_cycle`] and
         /// [`Cx::uses_24_hour_time`], marking the view and its memos dirty when it changes.
@@ -488,6 +500,8 @@ impl<S: 'static> Runtime<S> {
         /// assert!(!rt.srgb_blend());
         /// ```
         pub fn set_srgb_blend(enabled: bool);
+        /// Enables or disables element-local TPDF dithering on 8-bit render targets (`true` by default).
+        pub fn set_dither(enabled: bool);
         /// Switches the requested wide-color drawable depth, matching
         /// [`Tx::set_wide_color_depth`](crate::Tx::set_wide_color_depth).
         pub fn set_wide_color_depth(depth: crate::WideColorDepth);
@@ -563,6 +577,9 @@ impl<S: 'static> Runtime<S> {
         /// ```
         pub fn set_reveal_fps(fps: f32);
         pub fn set_font_smoothing(mode: crate::FontSmoothing);
+        /// Overrides numeric text raster tuning (dilation weight, coverage gamma, and DirectWrite
+        /// contrast) layered on top of [`Self::font_smoothing`] from the next frame.
+        pub fn set_text_tuning(tuning: crate::text::TextTuning);
         /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
         /// per-pixel outlines (`true` by default). Setting this to `false` keeps fixed-scale glides
         /// on cached atlas quads while actual scale animations still emit per-pixel outlines.
@@ -660,6 +677,26 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
         self.set_network_status_all(status)
+    }
+
+    /// Monotonic counter incremented on every [`NetworkStatus`](crate::NetworkStatus) transition
+    /// and every same-kind network path change reported by the host (such as a VPN toggle or DHCP
+    /// IP/gateway switch). Note that desktop fingerprints (Linux and Windows) cannot detect Wi-Fi
+    /// AP roaming when interface, gateway, and IP remain unchanged, and WebAssembly remains
+    /// status-only.
+    #[inline(always)]
+    pub fn network_path_generation(&self) -> u64 {
+        self.core().network_path_generation()
+    }
+
+    /// Emits a same-kind network path change transition for headless tests: increments
+    /// [`Self::network_path_generation`] and invokes
+    /// [`App::on_network_change`](crate::App::on_network_change) with the current
+    /// [`NetworkStatus`](crate::NetworkStatus) without dirtying views or memos that only read
+    /// [`Cx::network_status`](crate::Cx::network_status).
+    #[inline(always)]
+    pub fn notify_network_path_change(&mut self) {
+        self.notify_network_path_change_all();
     }
 
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build
@@ -764,6 +801,9 @@ impl<S: 'static> Runtime<S> {
     pub fn notify_url_change(&mut self, url: &str) -> bool {
         self.with_scoped_driver(|core, app| core.notify_url_change(app, url))
     }
+
+    /// Delivers a browser-like `popstate` in headless tests, invoking [`App::on_url_change`](crate::App::on_url_change) even when `url` is unchanged.
+    pub fn notify_popstate(&mut self, url: &str) -> bool { self.with_scoped_driver(|core, app| core.notify_popstate(app, url)) }
 
     /// Replaces the entire per-script fallback font map across every runtime on this thread
     /// (matching [`Tx::set_script_fallbacks`](crate::Tx::set_script_fallbacks)).

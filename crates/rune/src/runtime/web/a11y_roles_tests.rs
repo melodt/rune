@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 
 #[test]
@@ -147,9 +149,9 @@ fn tablist_and_closable_tabs_mirror_with_sibling_close_buttons() {
     assert_eq!(summary, [
         ("group", Some("div"), Some("tablist"), "Tabs", None, None, None),
         ("button", None, Some("tab"), "Alpha", Some(true), Some((1, Some(2))), Some(0)),
-        ("button", None, None, "Close Alpha", None, None, Some(0)),
+        ("button", None, None, "Close Alpha", None, None, None),
         ("button", None, Some("tab"), "Beta", Some(false), Some((2, Some(2))), Some(0)),
-        ("button", None, None, "Close Beta", None, None, Some(0)),
+        ("button", None, None, "Close Beta", None, None, None),
     ]);
 
     let tab_b_path = items[3].path.clone();
@@ -676,4 +678,277 @@ fn scrollbar_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_export() {
         "expected aria-roledescription in {}",
         bar_node.attrs
     );
+}
+
+#[test]
+fn container_and_leaf_gridcell_mirror_selected_state_without_polluting_listitem_or_group() {
+    fn view(sel: &bool, _: &mut Cx<bool>) -> El {
+        let sel = *sel;
+        crate::col()
+            .w_full()
+            .child(
+                crate::col()
+                    .key("grid")
+                    .role("grid")
+                    .size(240.0, 60.0)
+                    .child(
+                        crate::row()
+                            .key("row-a")
+                            .role("row")
+                            .focus_selected(sel)
+                            .size(240.0, 24.0)
+                            .child(
+                                crate::row()
+                                    .key("cell-wrap")
+                                    .role("gridcell")
+                                    .focus_selected(!sel)
+                                    .size(120.0, 24.0)
+                                    .child(crate::text("Wrap")),
+                            )
+                            .child(
+                                crate::text("Leaf")
+                                    .key("cell-leaf")
+                                    .role("gridcell")
+                                    .focus_selected(sel)
+                                    .size(120.0, 24.0),
+                            ),
+                    ),
+            )
+            .child(
+                crate::col()
+                    .key("list")
+                    .role("list")
+                    .size(240.0, 30.0)
+                    .child(
+                        crate::row()
+                            .key("li-a")
+                            .role("listitem")
+                            .focus_selected(true)
+                            .size(240.0, 24.0)
+                            .child(crate::text("Item")),
+                    ),
+            )
+            .child(
+                crate::row()
+                    .key("grp")
+                    .role("group")
+                    .label("Box")
+                    .focus_selected(true)
+                    .checked(true)
+                    .size(120.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new(true, view, (320.0, 200.0), Env::default());
+    rt.frame(0.0);
+    let find_key = |items: &[rune_json::Value], key: &str| -> rune_json::Value {
+        let suffix = format!("/{key}");
+        items
+            .iter()
+            .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(&suffix)))
+            .unwrap_or_else(|| panic!("missing {key} in {items:?}"))
+            .clone()
+    };
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json())
+        .expect("valid a11y_json")
+        .into_array()
+        .expect("a11y_json array");
+
+    let row_a = find_key(&items, "row-a");
+    let cell_wrap = find_key(&items, "cell-wrap");
+    let cell_leaf = find_key(&items, "cell-leaf");
+    let li_a = find_key(&items, "li-a");
+    let grp = find_key(&items, "grp");
+    assert_eq!(row_a.get("se"), Some(&json!(true)));
+    assert_eq!(cell_wrap.get("se"), Some(&json!(false)));
+    assert_eq!(cell_leaf.get("se"), Some(&json!(true)));
+    assert_eq!(
+        li_a.get("se"),
+        None,
+        "listitem <li> must not emit aria-selected"
+    );
+    assert_eq!(
+        grp.get("se"),
+        None,
+        "plain group must not emit aria-selected"
+    );
+    assert_eq!(grp.get("c"), None);
+    assert_eq!(grp.get("pr"), None);
+
+    let mut mirror = A11yMirror::default();
+    let _init = rt
+        .core()
+        .web_a11y_patch(&mut mirror)
+        .expect("initial patch");
+    rt.update(|sel, _| *sel = false);
+    rt.frame(0.0);
+    let patch =
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("patch")).unwrap();
+    let upserts = patch["u"].as_array().expect("patch upserts");
+    assert_eq!(find_key(upserts, "row-a").get("se"), Some(&json!(false)));
+    assert_eq!(find_key(upserts, "cell-wrap").get("se"), Some(&json!(true)));
+    assert_eq!(
+        find_key(upserts, "cell-leaf").get("se"),
+        Some(&json!(false))
+    );
+}
+
+#[test]
+fn web_a11y_focus_does_not_dedup_identical_payload_across_different_owner_fields() {
+    use crate::{TextEdit, text_input};
+
+    struct State {
+        a: TextEdit,
+        b: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::col()
+            .size(320.0, 200.0)
+            .child(
+                text_input(&s.a, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("field-a")
+                    .label("Email")
+                    .active_descendant("shared-opt")
+                    .size(200.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.a),
+            )
+            .child(
+                text_input(&s.b, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("field-b")
+                    .label("Email")
+                    .active_descendant("shared-opt")
+                    .size(200.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.b),
+            )
+            .child(
+                crate::col()
+                    .key("shared-list")
+                    .role("listbox")
+                    .label("Matches")
+                    .size(200.0, 40.0)
+                    .child(
+                        crate::el()
+                            .key("shared-opt")
+                            .role("option")
+                            .label("Run")
+                            .size(160.0, 24.0),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            a: TextEdit::new(""),
+            b: TextEdit::new(""),
+        },
+        view,
+        (320.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    rt.update(|_, tx| tx.focus("field-a", false));
+    rt.frame(0.0);
+    let first = rt
+        .core()
+        .web_a11y_focus(&mut mirror)
+        .expect("initial focus payload")
+        .to_owned();
+    assert!(
+        rt.core().web_a11y_focus(&mut mirror).is_none(),
+        "unchanged owner must still dedup"
+    );
+
+    // Switch to a different field pointing to the same active descendant with an identical payload.
+    rt.update(|_, tx| tx.focus("field-b", false));
+    rt.frame(0.0);
+    let second = rt
+        .core()
+        .web_a11y_focus(&mut mirror)
+        .expect("changing owning field must re-emit even when focus_json is identical")
+        .to_owned();
+    assert_eq!(second, first);
+    assert!(
+        rt.core().web_a11y_focus(&mut mirror).is_none(),
+        "subsequent idle frame on field-b must dedup again"
+    );
+}
+
+#[test]
+fn web_a11y_wraps_child_controls_in_heading_container_without_duplicate_leaf() {
+    fn view(show_btn: &bool, _: &mut Cx<bool>) -> El {
+        let mut dyn_h = crate::col().key("dyn-h").role("heading").level(3).label("Dynamic").size(200.0, 28.0);
+        if *show_btn {
+            dyn_h = dyn_h.child(
+                crate::row().key("dyn-btn").role("button").label("Open").on_press(|_: &mut bool| {}).size(120.0, 24.0),
+            );
+        }
+        crate::col().w_full().h_full().gap(4.0)
+            .child(
+                crate::col().key("acc-h").role("heading").level(3).size(200.0, 28.0)
+                    .child(crate::row().key("acc-btn").role("button").label("Details").on_press(|_: &mut bool| {}).size(120.0, 24.0)),
+            )
+            .child(
+                crate::col().key("def-h").role("heading").size(200.0, 28.0)
+                    .child(crate::row().key("def-lnk").href("https://example.com").label("Docs").size(120.0, 24.0)),
+            )
+            .child(
+                crate::col().key("clamp-h").role("heading").level(9).size(200.0, 28.0)
+                    .child(crate::row().key("clamp-btn").role("button").label("Deep").on_press(|_: &mut bool| {}).size(120.0, 24.0)),
+            )
+            .child(dyn_h)
+            .child(
+                crate::col().key("hid-h").role("heading").level(3).label("Only label").size(200.0, 28.0)
+                    .child(crate::row().key("hid-btn").role("button").label("Hidden").a11y_hidden().on_press(|_: &mut bool| {}).size(120.0, 24.0)),
+            )
+            .child(crate::el().key("leaf-h").role("heading").level(3).label("Plain").size(200.0, 28.0))
+            .child(crate::text("Title").key("txt-h").role("heading").level(1).size(200.0, 28.0))
+    }
+    let idx_of = |items: &[A11yItem], key: &str| {
+        let suffix = format!("/{key}");
+        items.iter().position(|it| it.path.ends_with(&suffix)).unwrap_or_else(|| panic!("missing {key}: {items:?}"))
+    };
+    let mut rt = Runtime::new(true, view, (400.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let items = rt.web_a11y_items();
+
+    let acc_h = idx_of(&items, "acc-h");
+    assert_eq!((items[acc_h].kind, items[acc_h].tag, items[acc_h].role, items[acc_h].level), ("group", Some("h3"), None, None));
+    assert_eq!(items[acc_h].text, "");
+    assert_eq!(items[acc_h].id.as_deref(), Some("acc-h"));
+    assert_eq!(items[idx_of(&items, "acc-btn")].parent, Some(acc_h));
+
+    let def_h = idx_of(&items, "def-h");
+    assert_eq!((items[def_h].kind, items[def_h].tag), ("group", Some("h2")));
+    assert_eq!(items[idx_of(&items, "def-lnk")].parent, Some(def_h));
+
+    let clamp_h = idx_of(&items, "clamp-h");
+    assert_eq!((items[clamp_h].kind, items[clamp_h].tag, items[clamp_h].level), ("group", Some("h6"), None));
+
+    let dyn_h = idx_of(&items, "dyn-h");
+    assert_eq!((items[dyn_h].kind, items[dyn_h].tag, items[dyn_h].text.as_str()), ("group", Some("h3"), "Dynamic"));
+    assert_eq!(items[idx_of(&items, "dyn-btn")].parent, Some(dyn_h));
+    assert_eq!(items.iter().filter(|it| it.path.ends_with("/dyn-h")).count(), 1);
+
+    let hid_h = &items[idx_of(&items, "hid-h")];
+    assert_eq!((hid_h.kind, hid_h.level, hid_h.text.as_str()), ("heading", Some(3), "Only label"));
+    let leaf_h = &items[idx_of(&items, "leaf-h")];
+    assert_eq!((leaf_h.kind, leaf_h.level, leaf_h.text.as_str()), ("heading", Some(3), "Plain"));
+    let txt_h = &items[idx_of(&items, "txt-h")];
+    assert_eq!((txt_h.kind, txt_h.level, txt_h.text.as_str()), ("heading", Some(1), "Title"));
+
+    // Incremental mirror cache updates when the wrapped control is removed.
+    let mut mirror = A11yMirror::default();
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("initial patch");
+    rt.update(|show, _| *show = false);
+    rt.frame(0.0);
+    let patch = rt.core().web_a11y_patch(&mut mirror).expect("removal patch");
+    assert!(patch.contains("\"k\":\"heading\""), "expected leaf heading after removing button: {patch}");
+    let after = rt.web_a11y_items();
+    let dyn_after = &after[idx_of(&after, "dyn-h")];
+    assert_eq!((dyn_after.kind, dyn_after.level, dyn_after.text.as_str()), ("heading", Some(3), "Dynamic"));
 }

@@ -30,6 +30,7 @@ extern crate alloc;
 mod boxes;
 mod error;
 mod props;
+mod sequence;
 
 pub use boxes::FileType;
 pub use boxes::FourCc;
@@ -57,6 +58,16 @@ pub use props::NclxColor;
 pub use props::PixelAspectRatio;
 pub use props::PixelInformation;
 pub use props::Transform;
+pub use sequence::AvifSample;
+pub use sequence::AvifSequence;
+pub use sequence::AvifTrack;
+pub use sequence::DEFAULT_MAX_SEQUENCE_DURATION_SECS;
+pub use sequence::DEFAULT_MAX_SEQUENCE_SAMPLES;
+pub use sequence::DEFAULT_MAX_SEQUENCE_TRACKS;
+pub use sequence::IDENTITY_MATRIX;
+pub use sequence::SequenceLimits;
+pub use sequence::read_avif_sequence;
+pub use sequence::read_avif_sequence_with_limits;
 
 use alloc::vec::Vec;
 
@@ -131,6 +142,11 @@ pub struct AvifData {
     pub grid: Option<GridImage>,
     /// Derived `grid` alpha image, if the associated alpha item has type `grid`.
     pub alpha_grid: Option<GridImage>,
+    /// Auxiliary alpha item type declared in `iinf`/`infe`, if an alpha item is present.
+    pub alpha_item_type: Option<FourCc>,
+    /// `true` when `iinf`/`infe` contains any derived image item (`iden`, `grid`, `iovl`, `tmap`)
+    /// or `iref` contains any `dimg` reference.
+    pub has_derived_items: bool,
 }
 
 impl AvifData {
@@ -160,6 +176,9 @@ pub fn read_avif_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<AvifDa
     let primary_id = parsed.meta.primary_item_id;
     let primary_item_type = parsed.meta.item_info(primary_id).map(|info| info.item_type);
     let alpha_id = parsed.meta.find_alpha_item(primary_id);
+    let alpha_item_type =
+        alpha_id.and_then(|aid| parsed.meta.item_info(aid).map(|info| info.item_type));
+    let has_derived_items = parsed.meta.has_derived_items();
     let premultiplied_alpha =
         alpha_id.is_some_and(|aid| parsed.meta.has_prem_ref(primary_id, aid));
 
@@ -205,6 +224,8 @@ pub fn read_avif_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<AvifDa
         exif,
         grid,
         alpha_grid,
+        alpha_item_type,
+        has_derived_items,
     })
 }
 

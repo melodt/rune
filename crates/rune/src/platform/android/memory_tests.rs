@@ -139,7 +139,7 @@ fn machine_routes_trim_memory_in_foreground_background_detached_and_ignores_afte
     // User presses Home: Paused -> SurfaceDestroyed -> Stopped.
     assert!(!run(&mut s, Event::Paused).is_empty());
     assert_eq!(run(&mut s, Event::SurfaceDestroyed), [Effect::DetachSurface]);
-    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false), Effect::BackgroundTick]);
     assert_eq!(s.surface, Surface::Detached);
     assert!(!s.can_draw());
 
@@ -339,7 +339,7 @@ fn page_stack_trim_memory_is_safe_when_empty_or_uninitialized_and_trims_all_live
         "dormant",
         AppSpec::new("Dormant", (360.0, 800.0), PageState::default, |_, _| el().w_full().h_full()),
     )
-    .options(WindowOptions { visible: false, ..Default::default() })
+    .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o })
     .state(PageState { log: log_dormant })
     .on_rest(|s: &mut PageState, _| {
         s.log.lock().unwrap().push("dormant:rest");
@@ -596,5 +596,64 @@ fn stale_view_trim_memory_is_rejected_across_machine_jni_and_kotlin() {
         matches_slice.contains("self.bridge.lock()")
             && matches_slice.contains("IsSameObject"),
         "Host::matches_view must verify the sending JNI view against self.bridge via IsSameObject",
+    );
+}
+
+#[test]
+fn android_trim_memory_dispatches_compositor_trim_caches_after_init() {
+    use crate::compose::{CacheTrim, Compositor, Frame};
+
+    struct TrimComp(Arc<Mutex<Vec<CacheTrim>>>);
+    impl Compositor<()> for TrimComp {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            f.draw_ui();
+        }
+        fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+            self.0.lock().unwrap().push(trim);
+            true
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dormant_seen = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new(AppSpec::new(
+        "AndroidTrim",
+        (200.0, 200.0),
+        || (),
+        |_, _| el().size(200.0, 200.0),
+    ))
+    .compositor(TrimComp(Arc::clone(&seen)));
+    let dormant_app = App::new(AppSpec::new(
+        "AndroidTrimDormant",
+        (200.0, 200.0),
+        || (),
+        |_, _| el().size(200.0, 200.0),
+    ))
+    .compositor(TrimComp(Arc::clone(&dormant_seen)));
+    let dormant = WindowSpec::from_app("dormant", dormant_app)
+        .options({ let mut o: crate::WindowOptions = Default::default(); o.visible = false; o });
+    let mut stack = make_stack();
+    stack.set_viewport((200.0, 200.0), 1.0);
+    stack.set_initial(vec![
+        WindowSpec::from_app("main", app).into(),
+        dormant.into(),
+    ]);
+
+    // `set_initial` activates and initializes the root page, while the hidden secondary page stays
+    // uninitialized and must never invoke its compositor hook.
+    stack.step_top_frame(0.0);
+    assert!(!stack.trim_memory(TrimMemoryAction::Soft));
+    assert!(!stack.trim_memory(TrimMemoryAction::Rest));
+    assert!(!stack.trim_memory(TrimMemoryAction::UiHidden));
+    assert!(!stack.trim_memory(TrimMemoryAction::Pressure));
+    assert!(dormant_seen.lock().unwrap().is_empty());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            CacheTrim::Active,
+            CacheTrim::Rest { all: false },
+            CacheTrim::Rest { all: true },
+            CacheTrim::MemoryWarning { all: true },
+        ]
     );
 }

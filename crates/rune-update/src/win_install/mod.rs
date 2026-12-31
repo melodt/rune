@@ -37,8 +37,10 @@
 //!    `HKCU\Software\Classes\<prog_id>\shell\open\command`), removed on [`unregister`] ONLY when
 //!    the registered command points inside `root`.
 //! 6. **Ownership (`resolve_owned`):** In-app self-update treats `root` as an owned installation
-//!    when [`has_receipt`] validates `<root>\install.json`, OR when [`installed_by_setup`] finds a
-//!    family `HKCU\...\Uninstall` entry pointing at `root` (backfilling `install.json` atomically),
+//!    when [`has_receipt`] validates `<root>\install.json`, OR when `<root>\install.json` is
+//!    absent and an `HKCU\...\Uninstall` entry keyed by `spec.app_id` or an explicit
+//!    `spec.family_ids` entry (never `family_prefix`) points at `root` (backfilling `install.json`
+//!    atomically),
 //!    or when explicitly unlocked for unsigned local testing (`force_owned` /
 //!    `WindowsPublisherPolicy::Disabled`).
 
@@ -53,9 +55,15 @@ pub mod resources;
 
 #[cfg(feature = "win-install")]
 pub mod overlay;
+#[cfg(all(feature = "win-install", any(windows, test)))]
+mod uninstall_temp;
 #[cfg(feature = "win-install")]
 mod zip;
 
+#[cfg(all(windows, feature = "win-install"))]
+pub mod adopt;
+#[cfg(all(test, windows, feature = "win-install", feature = "runtime"))]
+mod adopt_tests;
 #[cfg(all(windows, feature = "win-install"))]
 pub mod assoc;
 #[cfg(all(windows, feature = "win-install"))]
@@ -77,6 +85,8 @@ pub mod scheme;
 #[cfg(all(windows, feature = "win-install"))]
 pub mod shortcut;
 #[cfg(all(windows, feature = "win-install"))]
+pub mod ui;
+#[cfg(all(windows, feature = "win-install"))]
 mod uninstall;
 
 pub use product::{
@@ -88,16 +98,31 @@ pub use overlay::{
     MAX_SETUP_META_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, OverlayFooter, OverlayInfo,
     PeLayout, SetupMeta, append_overlay, extract_archive, extract_archive_bytes,
     extract_overlay_payload, parse_pe_layout_reader, read_overlay, read_overlay_from_bytes,
-    read_overlay_from_path, strip_pe_cert_table,
+    peek_overlay_from_path, read_overlay_from_path, strip_pe_cert_table,
+    verify_overlay_payload_at_path,
 };
 
+#[cfg(all(windows, feature = "win-install"))]
+pub use adopt::{AdoptOutcome, ForeignInstall};
+#[cfg(all(windows, feature = "win-install", feature = "runtime"))]
+pub use adopt::adopt;
+#[cfg(all(
+    windows,
+    feature = "win-install",
+    feature = "runtime",
+    any(test, feature = "test-hooks")
+))]
+pub use adopt::adopt_in;
 #[cfg(all(windows, feature = "win-install"))]
 pub use assoc::{CLASSES_KEY, command_points_inside};
 #[cfg(all(windows, feature = "win-install"))]
 pub use cli::{
-    InstallCliOptions, UninstallCleanupOptions, UninstallCliOptions, WIN_INSTALL_MARKER,
-    run_if_asked_with_product,
+    BeforeRemoveFn, DEFAULT_BEFORE_REMOVE_TIMEOUT, InstallCliOptions, UninstallCleanupOptions,
+    UninstallCliOptions, UninstallContext, WIN_INSTALL_MARKER, WinInstallHostOptions,
+    run_if_asked_with_options, run_if_asked_with_product, run_if_asked_with_ui,
 };
+#[cfg(all(windows, feature = "win-install"))]
+pub use ui::{DEFAULT_ICON_RESOURCE_ID, InstallUiText};
 #[cfg(all(windows, feature = "win-install"))]
 pub use self::ops::{
     Identity, default_root, installed_root, other_installs, refresh, refresh_under, register,
@@ -363,7 +388,9 @@ mod ops {
                 .flatten()
                 .map(|dir| dir.join(&link_file))
             {
-                if shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe)) {
+                if shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe))
+                    && shortcut::app_id_of(&link).is_none_or(|id| id == spec.app_id)
+                {
                     shortcut::stamp_toast_clsid(&link, clsid.as_str())?;
                     refreshed_shell = true;
                 }
@@ -627,7 +654,7 @@ mod ops {
         false
     }
 
-    fn size_kb(root: &Path) -> u32 {
+    pub(super) fn size_kb(root: &Path) -> u32 {
         fn walk(dir: &Path) -> u64 {
             std::fs::read_dir(dir)
                 .into_iter()

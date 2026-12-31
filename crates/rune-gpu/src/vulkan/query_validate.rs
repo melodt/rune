@@ -6,6 +6,8 @@
 use core::ops::Range;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
+
 use crate::types::{
     BufferUsages, COPY_BUFFER_ALIGNMENT, Extent3d, Features, IMMEDIATE_DATA_ALIGNMENT,
     ImageSubresourceRange, IndexFormat, QUERY_SET_MAX_QUERIES, QueryType, TextureFormat,
@@ -13,7 +15,9 @@ use crate::types::{
 };
 
 use super::VulkanQuerySet;
+use crate::vulkan::copy_check::CopyTextureMeta;
 use crate::vulkan::descriptors::VulkanTextureView;
+use crate::vulkan::sync::pending_init::is_full_attachment_clear;
 use crate::vulkan::device::{VulkanDeviceShared, VulkanTexture};
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, check_same_device, texture_aspect_flags, validate_buffer_span};
@@ -35,7 +39,7 @@ fn check_subresource_count(
 
 /// Validates `clear_texture` format, sample count, usage, aspect, and subresource bounds.
 ///
-/// Owned textures unconditionally include `TRANSFER_DST` at `vkCreateImage` time, whereas external
+/// Non-transient owned textures unconditionally include `TRANSFER_DST` at `vkCreateImage` time, whereas external
 /// and swapchain textures require explicit `TextureUsages::COPY_DST`. Returns `Ok(None)` when the
 /// validated mip or layer count is zero.
 #[allow(clippy::too_many_arguments)]
@@ -61,6 +65,11 @@ pub(crate) fn validate_clear_texture(
     if sample_count != 1 {
         return Err(VulkanError::InvalidArgument(
             "clear_texture requires a single-sampled texture",
+        ));
+    }
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        return Err(VulkanError::InvalidArgument(
+            "clear_texture does not support TRANSIENT_ATTACHMENT textures",
         ));
     }
     if !is_owned && !usage.contains(TextureUsages::COPY_DST) {
@@ -465,15 +474,15 @@ pub(crate) fn check_attachment_extent(
     Ok(())
 }
 
-/// Validates that a color or depth-stencil attachment sample count is non-zero and matches prior
-/// attachments in the same render pass.
+/// Validates that a color or depth-stencil attachment sample count is a valid Vulkan sample count
+/// and matches prior attachments in the same render pass.
 pub(crate) fn check_attachment_samples(
     expected: &mut Option<u32>,
     samples: u32,
 ) -> Result<(), VulkanError> {
-    if samples == 0 {
+    if crate::vulkan::try_sample_count_to_vk(samples).is_none() {
         return Err(VulkanError::InvalidArgument(
-            "render pass attachment sample count must be > 0",
+            "render pass attachment sample count must be 1, 2, 4, 8, or 16",
         ));
     }
     if let Some(prev) = *expected {
@@ -524,7 +533,9 @@ fn check_attachment_view(
     view: &VulkanTextureView,
 ) -> Result<(), VulkanError> {
     check_same_device(shared, &view.inner.shared)?;
-    if !view.usage().contains(TextureUsages::RENDER_ATTACHMENT) {
+    if !view.usage().contains(TextureUsages::RENDER_ATTACHMENT)
+        || view.raw() == vk::ImageView::null()
+    {
         return Err(VulkanError::InvalidArgument(
             "render pass attachment view lacks RENDER_ATTACHMENT usage",
         ));
@@ -538,8 +549,15 @@ pub(crate) fn check_render_attachment(
     view: &VulkanTextureView,
     expected_extent: &mut Option<(u32, u32)>,
     expected_samples: &mut Option<u32>,
+    view_mask: u32,
+    required_layers: u32,
 ) -> Result<(), VulkanError> {
     check_attachment_view(shared, view)?;
+    crate::vulkan::multiview::validate_attachment_layers(
+        view.inner.array_layer_count,
+        required_layers,
+        view_mask,
+    )?;
     check_attachment_extent(expected_extent, view.extent())?;
     check_attachment_samples(expected_samples, view.sample_count())
 }
@@ -563,20 +581,81 @@ pub(crate) fn check_resolve_attachment(
     )
 }
 
+/// Inline scratch capacity for render-pass attachment collections (up to 4 color + 1 depth/stencil).
+pub(crate) const INLINE_PASS_ATTACHMENTS: usize = 5;
+
+/// Subresource transition staged during `begin_render_pass` validation and emitted after creation.
+pub(crate) type StagedViewTransition =
+    (VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool, bool);
+
 /// Stages a subresource layout transition for an attachment view's backing texture, if owned/known.
 pub(crate) fn stage_view_transition(
     view: &VulkanTextureView,
     layout: vk::ImageLayout,
-    out: &mut Vec<(VulkanTexture, u32, u32, u32, u32, vk::ImageLayout)>,
+    layer_count: u32,
+    preserve_contents: bool,
+    clears_all_aspects: bool,
+    out: &mut SmallBuf<StagedViewTransition, INLINE_PASS_ATTACHMENTS>,
 ) {
     if let Some(tex) = view.texture() {
+        let full_overwrite = clears_all_aspects
+            && !preserve_contents
+            && is_full_attachment_clear(
+                CopyTextureMeta::from_texture(&tex),
+                view.format(),
+                view.inner.base_mip_level,
+                view.inner.mip_level_count,
+                view.inner.base_array_layer,
+                view.inner.array_layer_count,
+                view.extent(),
+                true,
+            );
+        // Framebuffers use `layers: 1`; multiview passes render `layer_count` contiguous layers.
         out.push((
             tex,
             view.inner.base_mip_level,
-            view.inner.mip_level_count,
+            view.inner.mip_level_count.min(1),
             view.inner.base_array_layer,
-            view.inner.array_layer_count,
+            view.inner.array_layer_count.min(layer_count),
             layout,
+            preserve_contents,
+            full_overwrite,
         ));
+    }
+}
+
+/// Transient attachment aspect-validity update staged during `begin_render_pass` validation and
+/// applied only after all fallible pass-creation steps succeed.
+pub(crate) struct StagedTransient {
+    pub(crate) tex_key: usize,
+    pub(crate) base_mip: u32,
+    pub(crate) mip_count: u32,
+    pub(crate) base_layer: u32,
+    pub(crate) layer_count: u32,
+    pub(crate) layout: vk::ImageLayout,
+    pub(crate) required: vk::ImageAspectFlags,
+    pub(crate) stored: vk::ImageAspectFlags,
+}
+
+/// Stages a transient attachment's required and stored aspect masks for post-pass local tracking.
+pub(crate) fn stage_transient_view(
+    view: &VulkanTextureView,
+    layout: vk::ImageLayout,
+    layer_count: u32,
+    required: vk::ImageAspectFlags,
+    stored: vk::ImageAspectFlags,
+    out: &mut SmallBuf<StagedTransient, INLINE_PASS_ATTACHMENTS>,
+) {
+    if let Some(tex) = view.inner.texture.as_ref() {
+        out.push(StagedTransient {
+            tex_key: Arc::as_ptr(tex).addr(),
+            base_mip: view.inner.base_mip_level,
+            mip_count: view.inner.mip_level_count.min(1),
+            base_layer: view.inner.base_array_layer,
+            layer_count: view.inner.array_layer_count.min(layer_count),
+            layout,
+            required,
+            stored,
+        });
     }
 }

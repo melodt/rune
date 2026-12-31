@@ -4,7 +4,7 @@
 use super::conn::{ExtensionInformation, ExtensionSet};
 use super::errors::{ConnectionError, ErrorKind, ParseError};
 use super::events::{Event, parse_xcb_event};
-use super::extensions::{randr, render, xinput};
+use super::extensions::{randr, render, xinput, xkb};
 use super::ffi::{
     IOV_ARRAY_LEN, IOV_SCRATCH_SLOTS, STANDARD_MAX_REQUEST_BYTES, checked_request_wire_len,
     fill_iov,
@@ -395,11 +395,11 @@ fn extension_events_and_replies_decode_correctly() {
     assert_eq!(oi.modes, vec![1001]);
     assert_eq!(oi.name, b"DP-1");
 
-    // XIQueryDevice ScrollClass parsing
-    let mut qd = vec![0u8; 32 + 12 + 4 + 8 + 24];
+    // XIQueryDevice ScrollClass and ValuatorClass parsing
+    let mut qd = vec![0u8; 32 + 12 + 4 + 8 + 24 + 44 + 40];
     wr_u16(&mut qd, 8, 1); // num_infos = 1
     wr_u16(&mut qd, 32, 5); // deviceid = 5
-    wr_u16(&mut qd, 38, 2); // num_classes = 2 (1 dummy + 1 scroll)
+    wr_u16(&mut qd, 38, 4); // num_classes = 4 (dummy + scroll + valuator + short valuator)
     wr_u16(&mut qd, 40, 4); // name_len = 4
     qd[44..48].copy_from_slice(b"mice");
     // class 0: unknown type 99, len = 2 words (8 bytes)
@@ -412,11 +412,56 @@ fn extension_events_and_replies_decode_correctly() {
     wr_u16(&mut qd, 62, 3); // number
     wr_u16(&mut qd, 64, xinput::ScrollType::VERTICAL.0);
     wr_i32(&mut qd, 72, 15); // increment = 15.0
+    // class 2: ValuatorClass type 2, len = 11 words (44 bytes)
+    wr_u16(&mut qd, 80, 2);
+    wr_u16(&mut qd, 82, 11);
+    wr_u16(&mut qd, 84, 5); // sourceid
+    wr_u16(&mut qd, 86, 3); // number
+    wr_i32(&mut qd, 108, 120); // value.integral @ +28
+    wr_u32(&mut qd, 112, 0x8000_0000); // value.frac @ +32 (120.5)
+    qd[120] = 1; // mode @ +40
+    // class 3: truncated ValuatorClass type 2, len = 10 words (40 bytes) -> Other
+    wr_u16(&mut qd, 124, 2);
+    wr_u16(&mut qd, 126, 10);
     let parsed_qd = xinput::parse_xi_query_device(&qd).expect("parse XIQueryDevice");
     let scroll = parsed_qd.infos[0].classes[1].data.as_scroll().expect("scroll class");
     assert_eq!(scroll.number, 3);
     assert_eq!(scroll.scroll_type, xinput::ScrollType::VERTICAL);
     assert_eq!(scroll.increment.integral, 15);
+    assert!(parsed_qd.infos[0].classes[1].data.as_valuator().is_none());
+    let valuator = parsed_qd.infos[0].classes[2].data.as_valuator().expect("valuator class");
+    assert_eq!(valuator.number, 3);
+    assert_eq!(valuator.value, xinput::Fp3232 { integral: 120, frac: 0x8000_0000 });
+    assert_eq!(valuator.mode, 1);
+    assert!(parsed_qd.infos[0].classes[2].data.as_scroll().is_none());
+    assert_eq!(parsed_qd.infos[0].classes[3].data, xinput::DeviceClassData::Other);
+
+    // XI_DeviceChanged reason parsing (offset 20, before libxcb's byte-32 full_sequence splice)
+    let mut xi_exts = ExtensionSet::default();
+    xi_exts.xinput =
+        Some(ExtensionInformation { major_opcode: 131, first_event: 0, first_error: 0 });
+    for reason in [xinput::ChangeReason::SLAVE_SWITCH, xinput::ChangeReason::DEVICE_CHANGE] {
+        let mut dc = [0u8; 36];
+        dc[0] = 35; // GE_GENERIC_EVENT
+        dc[1] = 131;
+        wr_u16(&mut dc, 2, 88);
+        wr_u16(&mut dc, 8, 1); // XI_DeviceChanged
+        wr_u16(&mut dc, 10, 2); // deviceid (master)
+        wr_u32(&mut dc, 12, 54_321); // time
+        wr_u16(&mut dc, 18, 10); // sourceid (slave)
+        dc[20] = reason.0;
+        wr_u32(&mut dc, 32, 0xCAFE_BABE);
+        match parse_xcb_event(&dc, &xi_exts).expect("parse XI_DeviceChanged") {
+            Event::XinputDeviceChanged(ev) => {
+                assert_eq!(ev.sequence, 88);
+                assert_eq!(ev.deviceid, 2);
+                assert_eq!(ev.time, 54_321);
+                assert_eq!(ev.sourceid, 10);
+                assert_eq!(ev.reason, reason);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     // RENDER QueryPictFormats
     let mut pf = vec![0u8; 32 + 28];
@@ -501,6 +546,23 @@ fn properties_and_resource_db_and_hostname_work() {
     // Trailing wildcard without component is ignored.
     let trailing = resource_manager::Database::new_from_data(b"Xft*: 99\n");
     assert_eq!(trailing.get_string("Xft.dpi", ""), None);
+
+    // Loose wildcard matching chooses the earliest feasible position (highest lexicographic rank)
+    // and respects tight suffixes without exponential backtracking.
+    let multi = resource_manager::Database::new_from_data(b"*a*b: loose\n*a.b: tight\n");
+    assert_eq!(multi.get_string("a.a.b", "A.A.B"), Some("loose"));
+    let tight_only = resource_manager::Database::new_from_data(b"*a.b: tight\n");
+    assert_eq!(tight_only.get_string("a.a.b", "A.A.B"), Some("tight"));
+
+    let adversarial = format!("{}*c: 1\n", "*a".repeat(20));
+    let adv_db = resource_manager::Database::new_from_data(adversarial.as_bytes());
+    let long_name = vec!["a"; 40].join(".");
+    let long_class = vec!["A"; 40].join(".");
+    assert_eq!(adv_db.get_string(&long_name, &long_class), None);
+
+    let adv_match = format!("{}*a: hit\n", "*a".repeat(20));
+    let adv_match_db = resource_manager::Database::new_from_data(adv_match.as_bytes());
+    assert_eq!(adv_match_db.get_string(&long_name, &long_class), Some("hit"));
 
     assert!(local_hostname().is_some_and(|h| !h.is_empty()));
 }
@@ -599,4 +661,179 @@ fn wm_hints_accepts_8_word_legacy_and_9_word_properties() {
     assert_eq!(parsed_full.window_group, Some(0x1234));
     assert_eq!(parsed_full.to_words()[8], 0x1234);
     assert_eq!(parsed_full.to_words()[0] & (1 << 6), 1 << 6);
+}
+
+#[test]
+fn xkb_select_events_header_and_mapping_notify_decode_correctly() {
+    let all_parts = xkb::MapPart::KEY_TYPES
+        | xkb::MapPart::KEY_SYMS
+        | xkb::MapPart::MODIFIER_MAP
+        | xkb::MapPart::EXPLICIT_COMPONENTS
+        | xkb::MapPart::KEY_ACTIONS
+        | xkb::MapPart::KEY_BEHAVIORS
+        | xkb::MapPart::VIRTUAL_MODS
+        | xkb::MapPart::VIRTUAL_MOD_MAP;
+    assert_eq!(xkb::MapPart::ALL, all_parts);
+    assert_eq!(xkb::MapPart::ALL.0, 0x00ff);
+
+    let mut assigned = xkb::MapPart::default();
+    assigned |= xkb::MapPart::KEY_SYMS;
+    assert_eq!(assigned, xkb::MapPart::KEY_SYMS);
+
+    let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
+        | xkb::EventType::MAP_NOTIFY
+        | xkb::EventType::STATE_NOTIFY;
+    let hdr = xkb::encode_select_events_header(
+        135,
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::EventType::default(),
+        events,
+        xkb::MapPart::ALL,
+        xkb::MapPart::ALL,
+    );
+    assert_eq!(hdr[0], 135);
+    assert_eq!(hdr[1], 1);
+    assert_eq!(&hdr[4..6], &0x0100u16.to_ne_bytes());
+    assert_eq!(&hdr[6..8], &0x0007u16.to_ne_bytes());
+    assert_eq!(&hdr[8..10], &0x0000u16.to_ne_bytes());
+    assert_eq!(&hdr[10..12], &0x0007u16.to_ne_bytes());
+    assert_eq!(&hdr[12..14], &0x00ffu16.to_ne_bytes());
+    assert_eq!(&hdr[14..16], &0x00ffu16.to_ne_bytes());
+
+    let exts = ExtensionSet {
+        xkb: Some(ExtensionInformation { major_opcode: 135, first_event: 85, first_error: 137 }),
+        ..ExtensionSet::default()
+    };
+    for (raw_type, req, first, count) in [
+        (xproto::MAPPING_NOTIFY_EVENT, xproto::Mapping::MODIFIER.0, 0u8, 0u8),
+        (xproto::MAPPING_NOTIFY_EVENT, xproto::Mapping::KEYBOARD.0, 255, 1),
+        (xproto::MAPPING_NOTIFY_EVENT | 0x80, xproto::Mapping::POINTER.0, 0, 0),
+    ] {
+        let mut raw = [0u8; 32];
+        raw[0] = raw_type;
+        wr_u16(&mut raw, 2, 42);
+        raw[4] = req;
+        raw[5] = first;
+        raw[6] = count;
+        match parse_xcb_event(&raw, &exts).expect("parse MappingNotify") {
+            Event::MappingNotify(ev) => {
+                assert_eq!(ev.response_type, raw_type);
+                assert_eq!(ev.sequence, 42);
+                assert_eq!(ev.request, req);
+                assert_eq!(ev.first_keycode, first);
+                assert_eq!(ev.count, count);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    let mut xkb_nkn = [0u8; 32];
+    xkb_nkn[0] = 85;
+    xkb_nkn[1] = 0;
+    wr_u16(&mut xkb_nkn, 2, 7);
+    wr_u32(&mut xkb_nkn, 4, 99);
+    xkb_nkn[8] = 3;
+    assert_eq!(
+        parse_xcb_event(&xkb_nkn, &exts).expect("parse XkbNewKeyboardNotify"),
+        Event::XkbNewKeyboardNotify(xkb::NewKeyboardNotifyEvent {
+            sequence: 7,
+            time: 99,
+            device_id: 3,
+        }),
+    );
+
+    let mut xkb_map = xkb_nkn;
+    xkb_map[1] = 1;
+    assert_eq!(
+        parse_xcb_event(&xkb_map, &exts).expect("parse XkbMapNotify"),
+        Event::XkbMapNotify(xkb::MapNotifyEvent { sequence: 7, time: 99, device_id: 3 }),
+    );
+}
+
+#[test]
+fn parse_xi_list_properties_valid_empty_and_truncated() {
+    let mut buf = vec![0u8; 32 + 12];
+    wr_u16(&mut buf, 8, 3);
+    wr_u32(&mut buf, 32, 101);
+    wr_u32(&mut buf, 36, 202);
+    wr_u32(&mut buf, 40, 303);
+    assert_eq!(
+        xinput::parse_xi_list_properties(&buf).expect("parse XIListProperties"),
+        xinput::XIListPropertiesReply { properties: vec![101, 202, 303] },
+    );
+
+    let empty = [0u8; 32];
+    assert_eq!(
+        xinput::parse_xi_list_properties(&empty).expect("empty XIListProperties"),
+        xinput::XIListPropertiesReply { properties: Vec::new() },
+    );
+
+    assert_eq!(xinput::parse_xi_list_properties(&[0u8; 31]), Err(ParseError::InsufficientData));
+    assert_eq!(xinput::parse_xi_list_properties(&buf[..43]), Err(ParseError::InsufficientData));
+
+    let mut overflow = [0u8; 32];
+    wr_u16(&mut overflow, 8, u16::MAX);
+    assert_eq!(xinput::parse_xi_list_properties(&overflow), Err(ParseError::InsufficientData));
+}
+
+#[test]
+fn with_connect_lock_serializes_concurrent_callers_and_recovers_from_poison() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    const THREADS: usize = 8;
+    const ITERS: usize = 32;
+
+    let barrier = Barrier::new(THREADS);
+    let active = AtomicUsize::new(0);
+    let max_active = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..ITERS {
+                    let seen = super::with_connect_lock(|| {
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_active.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        cur
+                    });
+                    assert_eq!(seen, 1);
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    assert_eq!(max_active.load(Ordering::Acquire), 1);
+    assert_eq!(completed.load(Ordering::Relaxed), THREADS * ITERS);
+
+    let panicked: std::thread::Result<u32> = std::panic::catch_unwind(|| {
+        super::with_connect_lock(|| panic!("intentional panic to verify poison recovery"))
+    });
+    assert!(panicked.is_err());
+
+    let after_poison = super::with_connect_lock(|| 42u32);
+    assert_eq!(after_poison, 42);
+}
+
+#[test]
+fn allow_events_encodes_opcode_35_mode_and_timestamp() {
+    assert_eq!(xproto::Allow::ASYNC_POINTER.0, 0);
+    assert_eq!(xproto::Allow::SYNC_POINTER.0, 1);
+    assert_eq!(xproto::Allow::REPLAY_POINTER.0, 2);
+    assert_eq!(xproto::Allow::ASYNC_KEYBOARD.0, 3);
+    assert_eq!(xproto::Allow::SYNC_KEYBOARD.0, 4);
+    assert_eq!(xproto::Allow::REPLAY_KEYBOARD.0, 5);
+    assert_eq!(xproto::Allow::ASYNC_BOTH.0, 6);
+    assert_eq!(xproto::Allow::SYNC_BOTH.0, 7);
+
+    let hdr = xproto::encode_allow_events(xproto::Allow::REPLAY_POINTER, 0x1234_5678);
+    assert_eq!(hdr[0], 35);
+    assert_eq!(hdr[1], 2);
+    assert_eq!(&hdr[2..4], &[0, 0]);
+    assert_eq!(u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]), 0x1234_5678);
 }

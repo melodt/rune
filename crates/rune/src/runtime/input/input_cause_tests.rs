@@ -2,6 +2,8 @@
 //! `El::on_input_change` dispatch path, strict scoping to `on_input_change`, panic-safe reset,
 //! and `Tx` size budget.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData};
 use rune_json::json;
 
@@ -105,8 +107,7 @@ fn make_rt(initial: &str) -> Runtime<Harness> {
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
         .path
@@ -361,6 +362,7 @@ fn text_drag_drop_insert_and_source_delete_report_drop() {
             target_path: dst_path,
             drop_offset: 5,
             copy: false,
+            plain_text: None,
         },
         &mut tx,
     );
@@ -622,7 +624,8 @@ fn multiline_text_key_with_linebreak_reports_line_break_cause() {
     assert_eq!(rt.state.edit.text, "a\n\r\n");
     assert_eq!(rt.state.changes.last().copied(), Some(Some(InputCause::LineBreak)));
 
-    // On a single-line field, line breaks are stripped so Key::Text("x\ny") reports Typed.
+    // On a single-line plain field, interior line breaks collapse to a space so Key::Text("x\ny")
+    // reports Typed.
     struct Single {
         edit: TextEdit,
         causes: Vec<Option<InputCause>>,
@@ -648,6 +651,6 @@ fn multiline_text_key_with_linebreak_reports_line_break_cause() {
     srt.frame(0.0);
     srt.key(KeyEvent { key: Key::Text("x\ny".into()), mods: Mods::NONE });
     srt.frame(0.0);
-    assert_eq!(srt.state.edit.text, "xy");
+    assert_eq!(srt.state.edit.text, "x y");
     assert_eq!(srt.state.causes, [Some(InputCause::Typed)]);
 }

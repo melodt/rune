@@ -24,7 +24,7 @@ use crate::platform::ios::drag_drop::DropSessionKind;
 use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::keys::MappedKey;
 use crate::platform::ios::picker::IosModalPick;
-use crate::platform::ios::text::session::SessionSnapshot;
+use crate::platform::ios::text::session::{ActiveSession, SessionSnapshot};
 use crate::platform::ios::trackpad::TrackpadOutput;
 
 /// Type-erased interface held by `RuneView` so Objective-C callbacks drive any `App<S>` without
@@ -40,6 +40,8 @@ pub(in crate::platform::ios) trait IosApp {
         dark: bool,
         safe_area: [f32; 4],
         keyboard_inset: f32,
+        visible: bool,
+        active: bool,
         wake: Waker,
     ) -> Result<(), String>;
     fn detach_layer(&mut self);
@@ -65,8 +67,10 @@ pub(in crate::platform::ios) trait IosApp {
         curve: crate::KeyboardCurve,
     );
     fn take_keyboard_dismiss_request(&mut self) -> bool;
+    fn has_interactive_keyboard_dismiss_at(&self, _x: f32, _y: f32) -> bool { false }
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
+    fn notify_network_path_change(&mut self);
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
@@ -77,6 +81,9 @@ pub(in crate::platform::ios) trait IosApp {
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
     /// Scrolls the focused or primary vertical scrollable container to the top.
     fn scroll_to_top(&mut self) -> bool;
+    fn has_on_screenshot(&self) -> bool;
+    fn shake(&mut self) -> bool;
+    fn screenshot(&mut self) -> bool;
     fn will_terminate(&mut self);
     fn touch(
         &mut self,
@@ -133,6 +140,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn perform_responder_paste(&mut self, from_open_popup: bool) -> bool;
     fn wants_system_paste_shortcut(&mut self) -> bool;
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
+    fn focus_gen(&self) -> u64 { 0 }
+    fn touch_long_press(&self) -> f64 { crate::platform::ios::field_touch::CARET_TAP_MAX_SECS }
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
     fn touch_handle_release(&mut self);
@@ -140,7 +149,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn has_open_text_menu(&self) -> bool;
     fn open_selection_text_menu(&mut self) -> bool;
     fn resolve_text_menu(&mut self, picked: Option<&str>);
-    fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
+    fn sample_text_session(&mut self, previous: Option<&ActiveSession>) -> Option<SessionSnapshot>;
+    fn rebind_text_session(&self, _sessions: &crate::platform::ios::text::session::SessionManager, _id: crate::platform::ios::text::session::SessionId) {}
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<FrameSummary>;
@@ -171,6 +181,13 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
     fn take_look_up(&mut self) -> Option<crate::LookUpRequest>;
     fn cancel_shares(&mut self);
+    fn take_auth_session(&mut self, waker: Waker) -> Option<crate::auth_session::Shown>;
+    fn cancel_auth_sessions(&mut self);
+    #[cfg(feature = "pay")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)>;
+    #[cfg(feature = "pay")]
+    fn answer_payment(&mut self, id: u64, result: crate::PaymentResult);
+    fn cancel_payments(&mut self);
     fn current_system_chrome(&self) -> crate::SystemChrome;
     fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;
     fn take_inspect_socket(&mut self) -> Option<String>;

@@ -361,10 +361,12 @@ pub struct SheetState {
     phase: SheetPhase,
     detent: SheetDetent,
     reduced_motion: bool,
+    drag_base_dy: f32,
     last_dy: f32,
     last_time: f64,
     last_move_time: f64,
     has_velocity: bool,
+    last_release_velocity: f32,
 }
 
 impl Default for SheetState {
@@ -382,10 +384,12 @@ impl SheetState {
             phase: SheetPhase::Closed,
             detent,
             reduced_motion: false,
+            drag_base_dy: 0.0,
             last_dy: 0.0,
             last_time: 0.0,
             last_move_time: 0.0,
             has_velocity: false,
+            last_release_velocity: 0.0,
         }
     }
     pub fn config(&self) -> &SheetConfig { &self.config }
@@ -400,6 +404,8 @@ impl SheetState {
     pub fn detent(&self) -> SheetDetent { self.config.clamp_detent(self.detent) }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
     pub fn set_reduced_motion(&mut self, reduced: bool) { self.reduced_motion = reduced; }
+    /// Signed vertical release velocity (pt/s, `> 0` downward) from the last `DragEnd`, or `0.0`.
+    #[inline] pub fn last_release_velocity(&self) -> f32 { self.last_release_velocity }
 
     #[must_use]
     pub fn open(&mut self) -> Effects<SheetEffect> { self.step(SheetEvent::Open { detent: None }) }
@@ -423,22 +429,44 @@ impl SheetState {
         self.set_detent(next)
     }
 
+    /// Seeds an active drag from the sheet's currently presented vertical offset (relative to its
+    /// resting detent, `> 0` downward), so catching a settling sheet holds it in place and applies
+    /// subsequent `DragMove` and `DragEnd` deltas from that position without spiking velocity.
+    /// No-op when not dragging or when `visual_dy` is non-finite.
+    pub fn seed_drag_offset(&mut self, visual_dy: f32) {
+        if !visual_dy.is_finite() { return; }
+        let SheetPhase::Dragging { start_height, drag_dy, velocity_y } = self.phase else { return };
+        let shift = visual_dy - self.drag_base_dy;
+        self.drag_base_dy = visual_dy;
+        self.last_dy = finite_delta(self.last_dy + shift);
+        self.phase = SheetPhase::Dragging {
+            start_height,
+            drag_dy: finite_delta(drag_dy + shift),
+            velocity_y,
+        };
+    }
+
     /// Signed visual vertical drag offset (`El::live_offset` Y) relative to resting position
     /// (`> 0` downward, `< 0` upward), with rubber-band resistance past limits.
     pub fn visual_drag_dy(&self, metrics: SheetMetrics) -> f32 {
         let SheetPhase::Dragging { start_height, drag_dy, .. } = self.phase else { return 0.0 };
         let layout = metrics.layout(self.detent(), &self.config);
         let max_up = (layout.highest_height - start_height).max(0.0);
-        if drag_dy < -max_up {
-            return -(max_up + rubber_band((-drag_dy) - max_up, MAX_RUBBER_BAND));
+        // Anchor resistance at a caught overshoot so pressing mid-settle never jumps backward.
+        let up_anchor = max_up.max(-self.drag_base_dy);
+        if drag_dy < -up_anchor {
+            let limit = (MAX_RUBBER_BAND - (up_anchor - max_up)).max(0.0);
+            return -(up_anchor + rubber_band((-drag_dy) - up_anchor, limit));
         }
         if !self.config.dismissible {
             let max_down = (start_height - layout.lowest_height).max(0.0);
-            if drag_dy > max_down {
-                return max_down + rubber_band(drag_dy - max_down, MAX_RUBBER_BAND);
+            let down_anchor = max_down.max(self.drag_base_dy);
+            if drag_dy > down_anchor {
+                let limit = (MAX_RUBBER_BAND - (down_anchor - max_down)).max(0.0);
+                return down_anchor + rubber_band(drag_dy - down_anchor, limit);
             }
         }
-        drag_dy.min(start_height + layout.bottom_offset)
+        drag_dy.min((start_height + layout.bottom_offset).max(self.drag_base_dy))
     }
 
     /// Normalized backdrop scrim opacity multiplier (`0.0..=1.0`).
@@ -501,17 +529,19 @@ impl SheetState {
                 let t = finite_time(now);
                 let start_height = metrics.layout(self.detent(), &self.config).height;
                 self.phase = SheetPhase::Dragging { start_height, drag_dy: 0.0, velocity_y: 0.0 };
+                self.drag_base_dy = 0.0;
                 self.last_dy = 0.0;
                 self.last_time = t;
                 self.last_move_time = t;
                 self.has_velocity = false;
+                self.last_release_velocity = 0.0;
                 Effects::none()
             }
             SheetEvent::DragMove { dy, now, .. } => {
                 let SheetPhase::Dragging { start_height, velocity_y, .. } = self.phase else {
                     return Effects::none();
                 };
-                let (dy, t) = (finite_delta(dy), finite_time(now));
+                let (dy, t) = (finite_delta(self.drag_base_dy + finite_delta(dy)), finite_time(now));
                 let next_v = self.record_velocity(dy, t, velocity_y);
                 self.phase = SheetPhase::Dragging { start_height, drag_dy: dy, velocity_y: next_v };
                 Effects::none()
@@ -520,7 +550,7 @@ impl SheetState {
                 let SheetPhase::Dragging { start_height, velocity_y, .. } = self.phase else {
                     return Effects::none();
                 };
-                let (dy, t) = (finite_delta(dy), finite_time(now));
+                let (dy, t) = (finite_delta(self.drag_base_dy + finite_delta(dy)), finite_time(now));
                 let next_v = self.record_velocity(dy, t, velocity_y);
                 let fresh_v = if self.has_velocity && (t - self.last_move_time) <= STALE_VELOCITY_DT {
                     next_v
@@ -528,6 +558,7 @@ impl SheetState {
                     0.0
                 };
                 self.reset_velocity();
+                self.last_release_velocity = if fresh_v.is_finite() { fresh_v } else { 0.0 };
                 self.resolve_release(start_height, dy, fresh_v, metrics)
             }
             SheetEvent::DragCancel => {
@@ -543,14 +574,19 @@ impl SheetState {
     }
 
     fn reset_velocity(&mut self) {
+        self.drag_base_dy = 0.0;
         self.last_dy = 0.0;
         self.last_time = 0.0;
         self.last_move_time = 0.0;
         self.has_velocity = false;
+        self.last_release_velocity = 0.0;
     }
 
     fn record_velocity(&mut self, dy: f32, now: f64, prev_v: f32) -> f32 {
         let (dt, delta) = (now - self.last_time, dy - self.last_dy);
+        if dt.is_nan() || dt < 0.0 {
+            return prev_v;
+        }
         let v = if dt >= MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
             let inst = delta / dt as f32;
             let blended = if self.has_velocity {

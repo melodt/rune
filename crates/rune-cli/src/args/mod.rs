@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use crate::CliError;
 
 use capture::parse_capture;
-use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay, parse_split};
+use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay, parse_split, parse_strip_panics};
 pub(crate) use flags::{parse_bool_flag, split_flag, value_or_next};
 pub use crate::external::ExternalArgs;
 pub use help::{
@@ -98,6 +98,8 @@ pub struct CheckArgs {
     pub rune_manifest: Option<PathBuf>,
     pub wasm_bindgen_cli: Option<String>,
     pub pins_only: bool,
+    pub a11y: bool,
+    pub base: Option<String>,
     pub cargo_args: Vec<String>,
 }
 
@@ -123,6 +125,7 @@ pub use crate::android::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
 pub use crate::bundle::BundleArgs;
 pub use crate::preview::PreviewArgs;
 pub use crate::split::{SplitArgs, SplitMode};
+pub use crate::strip_panics::{StripPanicsArgs, StripPanicsOptions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureInspectArgs {
@@ -193,6 +196,7 @@ pub enum Command {
     Android(AndroidCommand),
     Bundle(BundleArgs),
     Split(SplitArgs),
+    StripPanics(StripPanicsArgs),
     Help(Option<String>),
     Version,
     List,
@@ -223,6 +227,26 @@ pub fn parse_os_with_dirs(argv: &[OsString], dirs: &[PathBuf]) -> Result<Command
     parse_os_impl(argv, Some(dirs))
 }
 
+#[cfg(test)]
+pub(crate) fn parse_os_with_appimage(
+    argv: &[OsString],
+) -> Result<(Command, crate::bundle::AppImageArgs), CliError> {
+    parse_os_impl_with_extras(argv, None).map(|(cmd, appimage, _)| (cmd, appimage))
+}
+
+pub(crate) fn parse_os_with_extras(
+    argv: &[OsString],
+) -> Result<
+    (
+        Command,
+        crate::bundle::AppImageArgs,
+        crate::bundle::MsixArgs,
+    ),
+    CliError,
+> {
+    parse_os_impl_with_extras(argv, None)
+}
+
 fn os_args_to_utf8(cmd: &str, args: &[OsString]) -> Result<Vec<String>, CliError> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
@@ -241,6 +265,20 @@ fn parse_os_impl(
     argv: &[OsString],
     explicit_dirs: Option<&[PathBuf]>,
 ) -> Result<Command, CliError> {
+    parse_os_impl_with_extras(argv, explicit_dirs).map(|(cmd, _, _)| cmd)
+}
+
+fn parse_os_impl_with_extras(
+    argv: &[OsString],
+    explicit_dirs: Option<&[PathBuf]>,
+) -> Result<
+    (
+        Command,
+        crate::bundle::AppImageArgs,
+        crate::bundle::MsixArgs,
+    ),
+    CliError,
+> {
     let mut slice = argv.get(1..).unwrap_or(&[]);
     if let Some(exe) = argv.first() {
         let stem = std::path::Path::new(exe).file_stem();
@@ -252,7 +290,11 @@ fn parse_os_impl(
     }
 
     let Some(first_os) = slice.first() else {
-        return Ok(Command::Help(None));
+        return Ok((
+            Command::Help(None),
+            crate::bundle::AppImageArgs::default(),
+            crate::bundle::MsixArgs::default(),
+        ));
     };
     let Some(first) = first_os.to_str() else {
         return Err(usage_fmt(format_args!(
@@ -261,7 +303,7 @@ fn parse_os_impl(
         )));
     };
 
-    match first {
+    let cmd = match first {
         "-h" | "--help" => Ok(Command::Help(None)),
         "help" => Ok(Command::Help(
             slice.get(1).and_then(|s| s.to_str()).map(ToString::to_string),
@@ -290,8 +332,14 @@ fn parse_os_impl(
         "replay" => parse_replay(&os_args_to_utf8("replay", &slice[1..])?),
         "inspect" => crate::inspect::parse_inspect(&os_args_to_utf8("inspect", &slice[1..])?),
         "android" => crate::android::parse_android(&os_args_to_utf8("android", &slice[1..])?),
-        "bundle" => crate::bundle::parse_bundle(&os_args_to_utf8("bundle", &slice[1..])?),
+        "bundle" => {
+            return crate::bundle::parse_bundle_with_extras(&os_args_to_utf8(
+                "bundle",
+                &slice[1..],
+            )?);
+        }
         "split" => parse_split(&os_args_to_utf8("split", &slice[1..])?),
+        "strip-panics" => parse_strip_panics(&os_args_to_utf8("strip-panics", &slice[1..])?),
         other => {
             if crate::external::is_valid_external_name(other) {
                 let program = match explicit_dirs {
@@ -302,16 +350,25 @@ fn parse_os_impl(
                     }
                 };
                 if let Some(program) = program {
-                    return Ok(Command::External(ExternalArgs {
-                        name: other.to_string(),
-                        program,
-                        args: slice[1..].to_vec(),
-                    }));
+                    return Ok((
+                        Command::External(ExternalArgs {
+                            name: other.to_string(),
+                            program,
+                            args: slice[1..].to_vec(),
+                        }),
+                        crate::bundle::AppImageArgs::default(),
+                        crate::bundle::MsixArgs::default(),
+                    ));
                 }
             }
             Err(usage_fmt(format_args!(
                 "unknown command '{other}'. Run `rune --help` to see available commands."
             )))
         }
-    }
+    }?;
+    Ok((
+        cmd,
+        crate::bundle::AppImageArgs::default(),
+        crate::bundle::MsixArgs::default(),
+    ))
 }

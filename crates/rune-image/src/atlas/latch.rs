@@ -6,7 +6,7 @@
 //! guard to its empty-atlas fast path and dead-strips the `#[inline(never)]` / `#[cold]` bodies
 //! in `lifecycle.rs` and `upload.rs`.
 
-use std::collections::HashSet;
+use rune_core::HashSet;
 
 use super::{Backing, ImageAtlas, Placed, RelocatedSlot};
 use crate::pixels::Pixels;
@@ -62,6 +62,27 @@ impl ImageAtlas {
         self.read_page_rgba_impl(index)
     }
 
+    /// Materializes tightly packed RGBA8 buffers for the active GPU-backed pages in `requests`
+    /// (each `(page_index, half_open_texel_rects)`), for synchronous one-shot CPU subtree capture.
+    ///
+    /// Only released `gpu_only` entries overlapping the requested rects are reloaded; unrelated
+    /// pages and shelf slots stay untouched. On native targets, reloads run in parallel on the
+    /// decode worker pool up to `timeout` and capture-only copies are released afterward when
+    /// already GPU-resident and not requested elsewhere. Returns `Err` when a referenced
+    /// `gpu_only` image is still pending or unavailable instead of returning zeroed pixels.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_pages_rgba_for_capture(
+        &self,
+        requests: &[(usize, Vec<[u32; 4]>)],
+        timeout: std::time::Duration,
+    ) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        if !rune_core::render_used::image_used() || requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read_pages_rgba_for_capture_impl(requests, timeout)
+    }
+
     /// Marks every row for upload (a new texture or lost device).
     #[inline]
     pub fn invalidate(&mut self) {
@@ -85,6 +106,25 @@ impl ImageAtlas {
         self.end_frame_impl();
     }
 
+    /// Settles slots, pages, GPU pins, and budgeted residency heads touched during a skipped-build
+    /// or overlay-only frame into the existing `shown` set without advancing `frame` or clearing
+    /// previously shown entries.
+    #[doc(hidden)]
+    #[inline]
+    pub fn end_overlay_frame(&mut self) {
+        if !rune_core::render_used::image_used()
+            || (self.touched_slots.is_empty()
+                && self.touched_pages.is_empty()
+                && self.touched_cached.is_empty()
+                && !self.gpu_pins.has_drawn()
+                && self.deferred_this_frame.is_empty()
+                && !self.gpu_budget_active())
+        {
+            return;
+        }
+        self.end_overlay_frame_impl();
+    }
+
     /// Returns the pointer addresses of every [`crate::GpuResidentSlot`] currently bound to an
     /// active standalone or block page in this atlas, so `ImageUploadWorker` can retain shown
     /// textures while evicting unshown off-thread textures at rest.
@@ -92,7 +132,7 @@ impl ImageAtlas {
     #[inline]
     pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
         if !rune_core::render_used::image_used() {
-            return HashSet::new();
+            return Default::default();
         }
         self.active_gpu_slot_ptrs_impl()
     }

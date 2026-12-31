@@ -36,22 +36,22 @@ fn a_parked_target_binds_the_outline_texture_when_it_is_taken_back() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &text, (64, 64));
     let short = renderer.uber.outlines().expect("text asked for Windfoil").height();
     assert_eq!(short, crate::render::outlines::MIN_ROWS, "the store starts at its minimum");
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().outline_rows, short);
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().outline_rows, short);
 
     // The text leaves: its target waits in the spares.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    let parked = renderer.layers.spare[0].identity;
+    let parked = renderer.layers_fx().spare[0].identity;
 
     // The store grows past the texture while the target waits: nothing binds it yet.
     atlas.outlines = store(crate::render::outlines::MIN_ROWS as usize * 2);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     let tall = renderer.uber.outlines().expect("Windfoil stays built").height();
     assert!(tall > short, "the outline texture grew");
-    assert_eq!(renderer.layers.spare[0].outline_rows, short, "a parked target waits unbound");
+    assert_eq!(renderer.layers_fx().spare[0].outline_rows, short, "a parked target waits unbound");
 
     // Text needing the new rows takes that same target back, and it binds before it draws.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &text, (64, 64));
-    let slot = renderer.layers.targets[0].as_ref().expect("the layer has its target");
+    let slot = renderer.layers_fx().targets[0].as_ref().expect("the layer has its target");
     assert_eq!(slot.identity, parked, "the layer took the parked target back");
     assert_eq!(slot.outline_rows, tall, "and draws through the taller outline store");
     assert_eq!(slot.binding, renderer.layers.bindings, "bound in this frame's generation");
@@ -71,29 +71,29 @@ fn a_texture_switch_binds_no_parked_target_until_one_returns() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &quad, (64, 64));
     assert!(renderer.uber.outlines().is_none(), "no outline store yet");
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.layers.spare.len(), 4, "the four targets are parked");
-    let binds = renderer.layers.binds;
+    assert_eq!(renderer.layers_fx().spare.len(), 4, "the four targets are parked");
+    let binds = renderer.layers_fx().binds;
 
     // A layerless frame whose atlas grew outline records: the renderer switches to Windfoil and
     // makes its atlas pages again, rebinding every live target once.
     atlas.outlines = store(1);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     assert!(renderer.uber.outlines().is_some(), "the frame switched to Windfoil");
-    assert_eq!(renderer.layers.binds, binds, "a parked target makes no bind group");
+    assert_eq!(renderer.layers_fx().binds, binds, "a parked target makes no bind group");
     let generation = renderer.layers.bindings;
-    assert!(renderer.layers.spare.iter().all(|t| t.binding < generation), "every spare waits stale");
+    assert!(renderer.layers_fx().spare.iter().all(|t| t.binding < generation), "every spare waits stale");
 
     // One layer comes back and takes one of them: that target binds, once, and only it.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &quad[..3], (64, 64));
-    assert_eq!(renderer.layers.binds, binds + 1, "one target returned, so one bind group");
-    let slot = renderer.layers.targets[0].as_ref().expect("the layer has its target");
+    assert_eq!(renderer.layers_fx().binds, binds + 1, "one target returned, so one bind group");
+    let slot = renderer.layers_fx().targets[0].as_ref().expect("the layer has its target");
     assert_eq!(slot.binding, generation, "and it binds the frame's atlas and outline texture");
-    assert!(renderer.layers.spare.iter().all(|t| t.binding < generation), "the others still wait");
-    assert_eq!(renderer.layers.spare.len(), 3);
+    assert!(renderer.layers_fx().spare.iter().all(|t| t.binding < generation), "the others still wait");
+    assert_eq!(renderer.layers_fx().spare.len(), 3);
 
     // A frame that keeps that layer takes no new target and binds nothing.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &quad[..3], (64, 64));
-    assert_eq!(renderer.layers.binds, binds + 1, "a steady frame binds nothing");
+    assert_eq!(renderer.layers_fx().binds, binds + 1, "a steady frame binds nothing");
 }
 
 /// Builds a minimal `Kind::Image` instance sampling `page`.
@@ -165,20 +165,20 @@ fn a_layer_binds_only_the_image_pages_it_draws() {
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 8));
 
-    let target = renderer.layers.targets.iter().flatten().next().expect("the turned group has a target");
+    let target = renderer.layers_fx().targets.iter().flatten().next().expect("the turned group has a target");
     let bound: Vec<bool> = target.images.iter().map(Option::is_some).collect();
     assert_eq!(bound.iter().filter(|b| **b).count(), 1, "the group binds one image page: {bound:?}");
     assert!(target.glyphs.iter().all(Option::is_none), "and no glyph page, having no text");
-    assert_eq!(renderer.layers.page_binds, 1, "only one image bind group was created");
+    assert_eq!(renderer.layers_fx().page_binds, 1, "only one image bind group was created");
 
     // Streaming in a third unrelated image page must not rebind the turned layer target.
     let extra = solid_page([0, 255, 0, 255], 1024);
     let placed_extra = rt.images.place(&extra, [1024.0, 1024.0]).expect("places unrelated page");
     assert_eq!(placed_extra.page, 2);
-    let binds_before = renderer.layers.page_binds;
+    let binds_before = renderer.layers_fx().page_binds;
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 8));
-    assert_eq!(renderer.layers.page_binds, binds_before, "unrelated image page must not trigger target rebinds");
+    assert_eq!(renderer.layers_fx().page_binds, binds_before, "unrelated image page must not trigger target rebinds");
 
     let out_target = Offscreen::new(&gpu.device, 16, 8);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -237,10 +237,10 @@ fn a_layer_binds_only_the_extra_glyph_pages_it_draws() {
     ];
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (64, 16));
-    let t0 = renderer.layers.targets[0].as_ref().expect("layer 0");
-    let t1 = renderer.layers.targets[1].as_ref().expect("layer 1");
-    let t2 = renderer.layers.targets[2].as_ref().expect("layer 2");
-    let t3 = renderer.layers.targets[3].as_ref().expect("layer 3");
+    let t0 = renderer.layers_fx().targets[0].as_ref().expect("layer 0");
+    let t1 = renderer.layers_fx().targets[1].as_ref().expect("layer 1");
+    let t2 = renderer.layers_fx().targets[2].as_ref().expect("layer 2");
+    let t3 = renderer.layers_fx().targets[3].as_ref().expect("layer 3");
 
     assert!(t0.images.is_empty() && t0.glyphs.is_empty(), "rect + main-atlas glyph layer binds 0 pages");
     assert!(t1.images.is_empty() && t1.glyphs.is_empty(), "rect inheriting secondary glyph batch binds 0 pages");
@@ -248,12 +248,12 @@ fn a_layer_binds_only_the_extra_glyph_pages_it_draws() {
     assert_eq!(t2.glyphs.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true]);
     assert!(t3.images.is_empty(), "layer 3 binds no image pages");
     assert_eq!(t3.glyphs.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, true]);
-    assert_eq!(renderer.layers.page_binds, 2, "only the two secondary glyph pages were bound");
+    assert_eq!(renderer.layers_fx().page_binds, 2, "only the two secondary glyph pages were bound");
 
     // Steady-state repeat frame must create zero bind groups and leave scratch capacities flat.
     let caps = renderer.layers.page_bindings.scratch_capacities();
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (64, 16));
-    assert_eq!(renderer.layers.page_binds, 2, "steady frame creates no page bind groups");
+    assert_eq!(renderer.layers_fx().page_binds, 2, "steady frame creates no page bind groups");
     assert_eq!(renderer.layers.page_bindings.scratch_capacities(), caps, "scratch capacities stay flat");
 }
 
@@ -286,9 +286,9 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
         Instance::end_layer(),
     ];
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (32, 16));
-    assert_eq!(renderer.layers.page_binds, 2);
-    let v0_init = renderer.layers.targets[0].as_ref().unwrap().bound_images[0].1;
-    let v1_init = renderer.layers.targets[1].as_ref().unwrap().bound_images[0].1;
+    assert_eq!(renderer.layers_fx().page_binds, 2);
+    let v0_init = renderer.layers_fx().targets[0].as_ref().unwrap().bound_images[0].1;
+    let v1_init = renderer.layers_fx().targets[1].as_ref().unwrap().bound_images[0].1;
 
     // Resize middle page 1 in place (1024×1024 -> 1280×1280) while keeping pages 0 and 2 untouched.
     drop(p1);
@@ -301,12 +301,12 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
     assert_eq!(images.place(&p2, [1024.0, 1024.0]).expect("keep page 2").page, 2);
     images.end_frame();
     assert_eq!(s1_big.page, 1, "reused middle slot");
-    let binds_before = renderer.layers.page_binds;
+    let binds_before = renderer.layers_fx().page_binds;
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (32, 16));
-    assert_eq!(renderer.layers.page_binds, binds_before + 1, "only layer 1 rebinds after page 1 resize");
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)]);
-    let v1_resized = renderer.layers.targets[1].as_ref().unwrap().bound_images[0].1;
+    assert_eq!(renderer.layers_fx().page_binds, binds_before + 1, "only layer 1 rebinds after page 1 resize");
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)]);
+    let v1_resized = renderer.layers_fx().targets[1].as_ref().unwrap().bound_images[0].1;
     assert_ne!(v1_resized, v1_init, "layer 1 received a fresh version for resized page 1");
     assert_eq!(Some(v1_resized), renderer.layers.page_bindings.image_version(1));
 
@@ -318,8 +318,8 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
     images.end_frame();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     assert!(renderer.images[1].is_none(), "middle page 1 texture dropped");
-    assert!(renderer.layers.targets[1].as_ref().unwrap().images.is_empty(), "dropped page clears layer 1 binding");
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)], "layer 0 untouched");
+    assert!(renderer.layers_fx().targets[1].as_ref().unwrap().images.is_empty(), "dropped page clears layer 1 binding");
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)], "layer 0 untouched");
 
     let p1_same = solid_page([255, 255, 0, 255], 1280);
     assert_eq!(images.place(&p0, [1024.0, 1024.0]).expect("keep page 0").page, 0);
@@ -327,12 +327,12 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
     assert_eq!(images.place(&p2, [1024.0, 1024.0]).expect("keep page 2").page, 2);
     images.end_frame();
     assert_eq!(s1_same.page, 1);
-    let binds_before = renderer.layers.page_binds;
+    let binds_before = renderer.layers_fx().page_binds;
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
-    assert_eq!(renderer.layers.page_binds, binds_before + 1, "recreating same-size page 1 binds only layer 1");
-    let v1_reused = renderer.layers.targets[1].as_ref().unwrap().bound_images[0].1;
+    assert_eq!(renderer.layers_fx().page_binds, binds_before + 1, "recreating same-size page 1 binds only layer 1");
+    let v1_reused = renderer.layers_fx().targets[1].as_ref().unwrap().bound_images[0].1;
     assert!(v1_reused > v1_resized, "reused page slot version must strictly advance");
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)]);
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)]);
 
     // Secondary glyph page growth: only the layer drawing the grown page refreshes.
     text.begin_frame();
@@ -349,17 +349,17 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
         Instance::end_layer(),
     ];
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &glyph_instances, (32, 16));
-    let vg_init = renderer.layers.targets[1].as_ref().unwrap().bound_glyphs[0].1;
-    let binds_before = renderer.layers.page_binds;
+    let vg_init = renderer.layers_fx().targets[1].as_ref().unwrap().bound_glyphs[0].1;
+    let binds_before = renderer.layers_fx().page_binds;
 
     // Grow secondary glyph page 1 past ATLAS_START_ROWS (256 -> 512).
     text.begin_frame();
     assert!(text.icon_quad(&TEST_ICON, 1900, [0.0, 0.0]).is_some());
     assert!(text.icon_quad(&TEST_ICON, 300, [0.0, 0.0]).is_some());
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &glyph_instances, (32, 16));
-    assert_eq!(renderer.layers.page_binds, binds_before + 1, "only the glyph-page-1 layer refreshes on page 1 growth");
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)], "image layer untouched");
-    let vg_grown = renderer.layers.targets[1].as_ref().unwrap().bound_glyphs[0].1;
+    assert_eq!(renderer.layers_fx().page_binds, binds_before + 1, "only the glyph-page-1 layer refreshes on page 1 growth");
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)], "image layer untouched");
+    let vg_grown = renderer.layers_fx().targets[1].as_ref().unwrap().bound_glyphs[0].1;
     assert!(vg_grown > vg_init, "grown glyph page gets a new monotonic version");
     assert_eq!(Some(vg_grown), renderer.layers.page_bindings.glyph_version(0));
 }
@@ -398,8 +398,8 @@ fn shrinking_removing_pages_and_dropping_layers_leave_no_dangling_entries() {
         Instance::end_layer(),
     ];
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (32, 16));
-    let v0 = renderer.layers.targets[0].as_ref().unwrap().bound_images[0].1;
-    let binds_before = renderer.layers.page_binds;
+    let v0 = renderer.layers_fx().targets[0].as_ref().unwrap().bound_images[0].1;
+    let binds_before = renderer.layers_fx().page_binds;
 
     // Keep only p0; end_frame() + rest() drops p1 and truncates p2.
     assert_eq!(images.place(&p0, [1024.0, 1024.0]).expect("keep p0").page, 0);
@@ -411,24 +411,24 @@ fn shrinking_removing_pages_and_dropping_layers_leave_no_dangling_entries() {
     #[cfg(target_arch = "wasm32")]
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
 
-    let t0 = renderer.layers.targets[0].as_ref().unwrap();
-    let t1 = renderer.layers.targets[1].as_ref().unwrap();
+    let t0 = renderer.layers_fx().targets[0].as_ref().unwrap();
+    let t1 = renderer.layers_fx().targets[1].as_ref().unwrap();
     assert_eq!(t0.bound_images, vec![(0, v0)], "pruning trailing pages keeps live page 0 bound");
     assert!(t1.images.is_empty() && t1.bound_images.is_empty(), "truncated page 2 cleared with no dangling slot");
-    assert_eq!(renderer.layers.page_binds, binds_before, "pruning creates no bind groups");
+    assert_eq!(renderer.layers_fx().page_binds, binds_before, "pruning creates no bind groups");
 
     // Truncate secondary glyph pages: layer 1's glyph binding clears cleanly.
     text.atlas.pages.clear();
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (32, 16));
-    let t1 = renderer.layers.targets[1].as_ref().unwrap();
+    let t1 = renderer.layers_fx().targets[1].as_ref().unwrap();
     assert!(t1.glyphs.is_empty() && t1.bound_glyphs.is_empty(), "truncated glyph page leaves no dangling entry");
     assert!(t1.images.len() <= renderer.images.len());
 
     // Dropping all layers parks their targets with empty page binding tables.
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &[], (32, 16));
-    assert!(renderer.layers.targets.is_empty());
-    assert!(!renderer.layers.spare.is_empty());
-    for spare in &renderer.layers.spare {
+    assert!(renderer.layers_fx().targets.is_empty());
+    assert!(!renderer.layers_fx().spare.is_empty());
+    for spare in &renderer.layers_fx().spare {
         assert!(spare.images.is_empty() && spare.bound_images.is_empty() && spare.needed_images.is_empty());
         assert!(spare.glyphs.is_empty() && spare.bound_glyphs.is_empty() && spare.needed_glyphs.is_empty());
     }
@@ -477,24 +477,124 @@ fn nested_isolated_inline_and_skipped_layers_record_only_own_pages() {
 
     // Intentionally prepare BEFORE upload_images (valid API call order): no pages uploaded yet.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 32));
-    assert_eq!(renderer.layers.page_binds, 0, "no textures uploaded yet");
+    assert_eq!(renderer.layers_fx().page_binds, 0, "no textures uploaded yet");
 
     // Now upload_images runs and triggers refresh_layer_bindings using recorded needed pages.
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
-    let outer = renderer.layers.targets[0].as_ref().expect("outer target");
-    assert!(renderer.layers.targets[1].is_none(), "inline child has no target");
-    let inner = renderer.layers.targets[2].as_ref().expect("inner isolated target");
-    assert!(renderer.layers.targets[3].is_none(), "skipped child has no target");
+    let outer = renderer.layers_fx().targets[0].as_ref().expect("outer target");
+    assert!(renderer.layers_fx().targets[1].is_none(), "inline child has no target");
+    let inner = renderer.layers_fx().targets[2].as_ref().expect("inner isolated target");
+    assert!(renderer.layers_fx().targets[3].is_none(), "skipped child has no target");
 
     assert_eq!(outer.images.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true, true]);
     assert_eq!(inner.images.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, false, true]);
-    assert_eq!(renderer.layers.page_binds, 3, "outer binds pages 0,1 and inner binds page 2");
+    assert_eq!(renderer.layers_fx().page_binds, 3, "outer binds pages 0,1 and inner binds page 2");
 
     // Growing outlines (rebind_all -> rebind_layers) invalidates and recreates ONLY those 3 pages.
     atlas.outlines = store(1);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 32));
-    let after_first_outline = renderer.layers.page_binds;
+    let after_first_outline = renderer.layers_fx().page_binds;
     atlas.outlines = store(crate::render::outlines::MIN_ROWS as usize * 2);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 32));
-    assert_eq!(renderer.layers.page_binds, after_first_outline + 3, "rebind_all recreates only drawn page bindings");
+    assert_eq!(renderer.layers_fx().page_binds, after_first_outline + 3, "rebind_all recreates only drawn page bindings");
+}
+
+/// An isolated `Disposition::Render` ancestor enclosing a `Disposition::ScrollFadeBlur` viewport
+/// must record and bind the image, secondary glyph atlas, inline-child, and `InlineCutout` leaf
+/// image pages drawn into the enclosing pass (for the unblurred interior and exempt sticky ranges),
+/// while excluding pages owned strictly by nested isolated children.
+#[test]
+fn scroll_fade_blur_inside_isolated_layer_records_and_binds_interior_pages() {
+    use super::layers::plan::Disposition;
+    use super::layers::scroll_fade_blur::{
+        LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, ScrollFadeBlurEdge,
+    };
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::default();
+    let mut images = crate::pixels::ImageAtlas::default();
+
+    let ps: Vec<_> = (0..4).map(|k| solid_page([k * 60, 120, 200, 255], 1024)).collect();
+    for (k, p) in ps.iter().enumerate() {
+        assert_eq!(images.place(p, [1024.0, 1024.0]).expect("place").page, k);
+    }
+    images.end_frame();
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+
+    // Populate secondary glyph atlas page 1 (index 0 in `Target::glyphs`).
+    text.begin_frame();
+    assert!(text.icon_quad(&TEST_ICON, 1900, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&TEST_ICON, 160, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2);
+
+    const W: u32 = 200;
+    const H: u32 = 200;
+    let vp = [0.0, 0.0, W as f32, H as f32];
+    let edge = ScrollFadeBlurEdge { strip_width_px: 24.0, sigma_edge_px: 4.0 };
+    // Layer 1 starts at instance index 1 (inside outer translucent Layer 0 at index 0).
+    let sfb = LayerScrollFadeBlurDraw::new(
+        1,
+        vp,
+        [ScrollFadeBlurEdge::default(), edge, ScrollFadeBlurEdge::default(), edge],
+    )
+    .expect("active top and bottom scroll fade blur strips");
+
+    let mut sfb_open = Instance::begin_layer(vp, vp, LayerSpec::default());
+    sfb_open.params[3] = LAYER_SCROLL_FADE_BLUR_PARAM;
+    sfb_open.uv = pack_u64_f32(sfb.state_hash);
+
+    let mut cutout_open = Instance::begin_layer([60.0, 80.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    cutout_open.radii = [76.0, 96.0, 4.0, 6.0];
+
+    let instances = vec![
+        // Layer 0 (outer isolated): translucent ancestor enclosing the blurred scroll viewport.
+        Instance::begin_layer(vp, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        // Layer 1 (ScrollFadeBlur): blurred edge strips + sharp interior drawn into Layer 0.
+        sfb_open,
+        // Direct interior image (page 0) and secondary glyph atlas page (page 1 -> slot 0).
+        image_inst([10.0, 80.0, 32.0, 32.0], 0, [0.0, 0.0, 32.0, 32.0]),
+        glyph_inst([10.0, 120.0, 16.0, 16.0], 1),
+        // Layer 2 (Inline child inside ScrollFadeBlur): image page 1 draws into Layer 0.
+        Instance::begin_layer([40.0, 80.0, 16.0, 16.0], [40.0, 80.0, 56.0, 96.0], LayerSpec::default()),
+        image_inst([40.0, 80.0, 16.0, 16.0], 1, [0.0, 0.0, 16.0, 16.0]),
+        Instance::end_layer(),
+        // Layer 3 (InlineCutout inside ScrollFadeBlur): leaf image page 2 draws into Layer 0.
+        cutout_open,
+        image_inst([60.0, 80.0, 32.0, 32.0], 2, [0.0, 0.0, 32.0, 32.0]),
+        Instance::end_layer(),
+        // Layer 4 (nested isolated Render inside ScrollFadeBlur): owns page 3 only.
+        Instance::begin_layer([100.0, 80.0, 32.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        image_inst([100.0, 80.0, 32.0, 32.0], 3, [0.0, 0.0, 32.0, 32.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (W, H));
+
+    let fx = renderer.layers_fx();
+    assert!(matches!(fx.planner.dispositions[0], Disposition::Render { .. }), "outer: {:?}", fx.planner.dispositions);
+    assert!(matches!(fx.planner.dispositions[1], Disposition::ScrollFadeBlur { .. }), "sfb: {:?}", fx.planner.dispositions);
+    assert_eq!(fx.planner.dispositions[2], Disposition::Inline, "inline child: {:?}", fx.planner.dispositions);
+    assert!(matches!(fx.planner.dispositions[3], Disposition::InlineCutout(_)), "cutout child: {:?}", fx.planner.dispositions);
+    assert!(matches!(fx.planner.dispositions[4], Disposition::Render { .. }), "nested render: {:?}", fx.planner.dispositions);
+
+    let outer = fx.targets[0].as_ref().expect("outer target");
+    assert_eq!(outer.needed_images, vec![0, 1, 2], "outer target must record ScrollFadeBlur interior/inline/cutout pages only");
+    assert_eq!(outer.images.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true, true, true]);
+    assert_eq!(outer.needed_glyphs, vec![0], "outer target must record secondary glyph page drawn inside ScrollFadeBlur");
+    assert_eq!(outer.glyphs.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true]);
+
+    let inner = fx.targets[4].as_ref().expect("nested isolated target");
+    assert_eq!(inner.needed_images, vec![3]);
+    assert_eq!(inner.images.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, false, false, true]);
+    assert!(inner.needed_glyphs.is_empty());
+
+    // Encoding the frame must succeed without tripping `resolve_glyph_bind`'s debug_assert!.
+    let target = Offscreen::new(&gpu.device, W, H);
+    let mut encoder = gpu.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+    renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    gpu.queue.submit([encoder.finish()]);
 }

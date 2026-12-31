@@ -19,11 +19,13 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "eager-scroll-cull",
     "headless",
     "hunspell",
     "json",
     "media",
     "retained-paint",
+    "retained-region",
     "spellcheck",
     "text-edit",
     "text-full",
@@ -36,31 +38,37 @@ accessibility = ["a11y-tree", "rune-a11y?/android", "rune-el/accessibility"]
 dbus = ["rune-el/dbus"]
 desktop-shell = ["rune-el/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools"]
-frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile"]
-headless = ["rune-el/headless"]
-hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
+eager-scroll-cull = []
+frame-profile = ["rune-el/frame-profile", "rune-render-core/frame-profile"]
+headless = ["static-html-snapshot", "rune-el/headless"]
+hot = ["dep:subsecond", "dep:rune-preview", "devtools", "retained-region", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
 json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
-media = ["dep:rune-media", "rune-render/media", "rune-el/media"]
+media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]
 retained-paint = []
+retained-region = []
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
+static-html-snapshot = ["rune-el/static-html-snapshot"]
 test-helpers = [
     "a11y-tree",
     "devtools",
+    "eager-scroll-cull",
     "headless",
     "retained-paint",
+    "retained-region",
     "test-support",
     "text-selection",
     "virtual-list",
     "rune-el/test-helpers",
+    "rune-layout/test-helpers",
 ]
 test-support = ["rune-el/test-support"]
 text-edit = ["text-selection", "dep:rune-edit", "rune-el/text-edit"]
 text-full = ["rune-text/text-full"]
 text-selection = []
 tooling = ["devtools", "headless", "rune-el/tooling"]
-virtual-list = []
-web-video = ["media", "rune-media?/web-video"]
+virtual-list = ["rune-layout/css-grid"]
+web-video = ["media", "rune-media-surface?/web-video"]
 windows-system-material = ["desktop-shell"]
 
 [dependencies]
@@ -73,12 +81,12 @@ rune-el = { workspace = true }
 rune-image = { workspace = true }
 rune-json = { workspace = true, optional = true }
 rune-layout = { workspace = true }
-rune-media = { workspace = true, optional = true }
+rune-media-surface = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
-rune-render = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }
@@ -91,7 +99,8 @@ rune-json = { workspace = true }
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-json = { workspace = true }
-rune-render = { workspace = true, features = ["test-hooks"] }
+rune-layout = { workspace = true, features = ["css-grid", "test-helpers"] }
+rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
 
 [lints]

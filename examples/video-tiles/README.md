@@ -22,7 +22,7 @@ readback is timed. No window, physical display, decoder, or network is measured.
 
 ```rust,ignore
 let surface = rune::NativeSurface::new(); // keep in app state; clones share a bounded slot
-surface.set_waker(waker);                 // from AppSpec::setup
+surface.set_waker(waker);                 // from AppSpec.setup
 surface.set_observer(Arc::new(|timing| {
     // First notification: frame_id + submitted_at (std::time::Instant).
     // Second: completed_at plus optional GPU render-pass timestamp seconds.
@@ -114,7 +114,7 @@ each `push` still wakes the app.
   command buffer but keeps the acquired drawable private. There is no cheap, supported
   presented-handler hook to prototype without owning that shell. GPU-done is not present.
 
-Verification: `cargo test -p rune-media native_surface -- --test-threads=1` (and `cargo test -p rune --lib -- native_surface:: --test-threads=1` for renderer interleaving).
+Verification: `cargo test -p rune-media-surface native_surface -- --test-threads=1` (and `cargo test -p rune --lib -- native_surface:: --test-threads=1` for renderer interleaving).
 The GPU test compares native IOSurface and byte-upload results with a scalar colour oracle,
 checks exact one-pixel patterns, fitting/clipping, notifications, and released backing ownership.
 The overlap test acquires the same exclusive device lock as presentation while GPU work

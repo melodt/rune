@@ -9,22 +9,34 @@ use crate::app::{Activation, CloseResponse, WindowRequest};
 use crate::window::WakeEvent;
 use crate::windows::AnyWindowSpec;
 
-use super::{PageEntry, PageShellAction, PageStack};
+use super::{AndroidPage, PageEntry, PageShellAction, PageStack};
 
 /// Maximum nested pump iterations per host turn (guards against re-entrant open/close loops).
 const MAX_PUMP_ROUNDS: usize = 16;
 
 impl PageStack {
+    /// Takes a pending `Tx::open_auth` request from the top visible page, if any.
+    #[cfg(target_os = "android")]
+    pub(in crate::platform::android) fn take_auth_session(&mut self) -> Option<crate::auth_session::Shown> {
+        let &top_slot = self.visible_stack.last()?;
+        let wake = self.waker.clone();
+        self.slots.get_mut(top_slot)?.as_mut()?.take_auth_session(&wake)
+    }
+
     fn key_is_open(&self, key: &str) -> bool {
         self.slots.iter().flatten().any(|p| p.key() == key)
     }
 
     pub(super) fn register_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> Option<(usize, bool)> {
         if self.key_is_open(spec.key()) {
-            eprintln!("rune: a window keyed {:?} is already open", spec.key());
+            rune_core::eprintln_lossy!("rune: a window keyed {:?} is already open", spec.key());
             return None;
         }
-        let PageEntry(mut page) = spec.into_android_page();
+        let mut incoming = None;
+        let erased = spec.into_android_page(&mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        let PageEntry(mut page) = PageEntry::from_erased(erased, incoming.unwrap_or_default());
         let slot = self.slots.len();
         let start_visible = force_root || page.start_visible();
         let queue = Arc::clone(&self.handle_events);
@@ -150,11 +162,17 @@ impl PageStack {
         }
         page.cancel_file_dialogs();
         page.cancel_user_presence();
+        page.cancel_payments();
+        page.cancel_shares();
+        page.cancel_auth_sessions();
         page.mark_closed();
+        self.cancel_active_share_for_slot(slot);
         #[cfg(target_os = "android")]
         if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_pick_owner = None; }
         #[cfg(target_os = "android")]
         if self.pending_presence_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_presence_owner = None; }
+        #[cfg(target_os = "android")]
+        if self.pending_payment_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_payment_owner = None; }
         if !keep {
             self.slots[slot] = None;
         }
@@ -190,12 +208,42 @@ impl PageStack {
         }
     }
 
-    fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
+    /// Effective [`ColorScheme`] of the topmost visible page (defaults to [`ColorScheme::System`]),
+    /// resolving [`ColorScheme::System`] against the app-wide override.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_color_scheme(&self) -> ColorScheme {
+        self.top_page()
+            .map_or(ColorScheme::System, AndroidPage::color_scheme)
+            .effective_for_window(self.env.app_color_scheme)
+    }
+
+    /// Drains any pending `Tx::set_color_scheme` override from every live slot immediately.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn sync_tx_color_scheme(&mut self) -> bool {
+        let mut changed = false;
+        for slot in 0..self.slots.len() {
+            if let Some(scheme) = self.slots[slot].as_mut().and_then(|p| p.take_tx_color_scheme()) {
+                changed |= self.set_slot_color_scheme(slot, scheme);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
         let Some(Some(page)) = self.slots.get_mut(slot) else {
             return false;
         };
-        page.set_color_scheme(scheme, self.env.dark);
+        page.set_color_scheme(scheme, self.env.app_color_scheme.is_dark(self.env.dark));
         self.visible_stack.last().copied() == Some(slot)
+    }
+
+    fn set_app_color_scheme(&mut self, scheme: ColorScheme) -> bool {
+        if self.env.app_color_scheme == scheme {
+            return false;
+        }
+        self.env.app_color_scheme = scheme;
+        self.sync_top_env();
+        true
     }
 
     fn set_slot_exclude_from_capture(&mut self, slot: usize, exclude: bool) -> bool {
@@ -274,8 +322,9 @@ impl PageStack {
         while slot < self.slots.len() {
             let env = self.env.clone();
             let wake = self.waker.clone();
+            let visible = self.host_visible && self.visible_stack.last().copied() == Some(slot);
             let batch = match self.slots[slot].as_mut() {
-                Some(page) => page.drain_shared(env, &wake),
+                Some(page) => page.drain_shared(env, &wake, visible),
                 None => {
                     slot += 1;
                     continue;
@@ -285,7 +334,7 @@ impl PageStack {
                 changed = true;
             }
             if let Some(scheme) = batch.color_scheme {
-                changed |= self.set_slot_color_scheme(slot, scheme);
+                changed |= self.set_app_color_scheme(scheme);
             }
             match batch.window {
                 Some(WindowRequest::Open(_) | WindowRequest::Show) => {
@@ -311,13 +360,16 @@ impl PageStack {
         let mut changed = false;
         let mut slot = 0;
         while slot < self.slots.len() {
-            let action = match self.slots[slot].as_mut() {
-                Some(page) => page.take_shell_action(),
+            let (tx_scheme, action) = match self.slots[slot].as_mut() {
+                Some(page) => (page.take_tx_color_scheme(), page.take_shell_action()),
                 None => {
                     slot += 1;
                     continue;
                 }
             };
+            if let Some(scheme) = tx_scheme {
+                changed |= self.set_slot_color_scheme(slot, scheme);
+            }
             match action {
                 PageShellAction::Close => changed |= self.close_slot(slot),
                 PageShellAction::UserCloseRequest => changed |= self.request_close_slot(slot),
@@ -345,5 +397,100 @@ impl PageStack {
             }
         }
         any
+    }
+
+    /// Runs a non-drawing background turn across the stack (`pump` for shared/handle updates
+    /// followed by `poll_hidden` on initialized pages) without touching any surface, renderer,
+    /// or layout.
+    ///
+    /// Returns `(dirty, wake_after_secs)` where `wake_after_secs` is the earliest finite
+    /// `poll_wake_deadline` across initialized pages (ignoring paused UI animations).
+    pub(crate) fn background_tick(&mut self) -> (bool, Option<f64>) {
+        let mut dirty = self.pump();
+        let mut wake_after_secs: Option<f64> = None;
+        for slot in 0..self.slots.len() {
+            let Some(page) = self.slots[slot].as_mut() else {
+                continue;
+            };
+            let (page_dirty, page_wake) = page.background_tick();
+            dirty |= page_dirty;
+            if let Some(secs) = page_wake.filter(|s| s.is_finite()) {
+                wake_after_secs = Some(wake_after_secs.map_or(secs, |cur| cur.min(secs)));
+            }
+        }
+        if self.pump() {
+            dirty = true;
+            wake_after_secs = None;
+            for slot in 0..self.slots.len() {
+                if let Some(secs) = self.slots[slot]
+                    .as_deref()
+                    .and_then(AndroidPage::poll_wake_after_secs)
+                    .filter(|s| s.is_finite())
+                {
+                    wake_after_secs = Some(wake_after_secs.map_or(secs, |cur| cur.min(secs)));
+                }
+            }
+        }
+        (dirty, wake_after_secs)
+    }
+
+    /// Bitmask of opt-in device signals subscribed by any visible page in this activity
+    /// (`1 = App::on_shake`, `2 = App::on_screenshot`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn device_signal_mask(&self) -> i32 {
+        self.visible_stack.iter().fold(0, |mask, &slot| {
+            mask | self
+                .slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .map_or(0, AndroidPage::device_signal_mask)
+        })
+    }
+
+    /// Dispatches a device shake to the topmost visible page that registered `App::on_shake`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn dispatch_shake(&mut self) -> bool {
+        let mut handled = false;
+        for idx in (0..self.visible_stack.len()).rev() {
+            let slot = self.visible_stack[idx];
+            if let Some(Some(page)) = self.slots.get_mut(slot)
+                && page.dispatch_shake()
+            {
+                handled = true;
+                break;
+            }
+        }
+        if handled {
+            _ = self.pump();
+        }
+        handled
+    }
+
+    /// Dispatches a screenshot notification to the topmost visible page that registered
+    /// `App::on_screenshot`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn dispatch_screenshot(&mut self) -> bool {
+        let mut handled = false;
+        for idx in (0..self.visible_stack.len()).rev() {
+            let slot = self.visible_stack[idx];
+            if let Some(Some(page)) = self.slots.get_mut(slot)
+                && page.dispatch_screenshot()
+            {
+                handled = true;
+                break;
+            }
+        }
+        if handled {
+            _ = self.pump();
+        }
+        handled
+    }
+
+    /// Union of [`crate::Compositor::features`] requested by all pages currently in the stack.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn compositor_features(&self) -> rune_gpu::Features {
+        self.slots.iter().flatten().fold(rune_gpu::Features::empty(), |acc, page| {
+            acc | page.compositor_features()
+        })
     }
 }

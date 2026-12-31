@@ -418,11 +418,12 @@ impl ImageAtlas {
             self.sync_gauge();
             return Some((placed, None, held));
         }
+        self.mark_gpu_pin_deferred(pixels);
         handle.request_reload();
         None
     }
 
-    fn find_block_decoded(&self, index: usize) -> Option<(Arc<Decoded>, Option<Arc<GpuOnlyImage>>)> {
+    pub(super) fn find_block_decoded(&self, index: usize) -> Option<(Arc<Decoded>, Option<Arc<GpuOnlyImage>>)> {
         let page = self.pages.get(index)?;
         for p in page.pending.iter().rev() {
             if let PendingData::Frame(data) = &p.data {

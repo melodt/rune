@@ -285,6 +285,15 @@ impl Property {
     pub const DELETE: Self = Self(1);
 }
 
+/// Core X11 `MappingNotify` `request` values (X11 protocol §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Mapping(pub u8);
+impl Mapping {
+    pub const MODIFIER: Self = Self(0);
+    pub const KEYBOARD: Self = Self(1);
+    pub const POINTER: Self = Self(2);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct WindowClass(pub u16);
 impl WindowClass {
@@ -335,6 +344,19 @@ impl GrabStatus {
     pub const INVALID_TIME: Self = Self(2);
     pub const NOT_VIEWABLE: Self = Self(3);
     pub const FROZEN: Self = Self(4);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Allow(pub u8);
+impl Allow {
+    pub const ASYNC_POINTER: Self = Self(0);
+    pub const SYNC_POINTER: Self = Self(1);
+    pub const REPLAY_POINTER: Self = Self(2);
+    pub const ASYNC_KEYBOARD: Self = Self(3);
+    pub const SYNC_KEYBOARD: Self = Self(4);
+    pub const REPLAY_KEYBOARD: Self = Self(5);
+    pub const ASYNC_BOTH: Self = Self(6);
+    pub const SYNC_BOTH: Self = Self(7);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

@@ -49,7 +49,7 @@ fn syntax_session_highlights_past_128_kib_and_merges_adjacent_kinds() {
 
 #[test]
 fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
-    for plain_tag in [None, Some(""), Some("text"), Some("plain"), Some("log"), Some("csv")] {
+    for plain_tag in [None, Some(""), Some("text"), Some("plain"), Some("logs"), Some("raw")] {
         let mut plain = SyntaxSession::new(plain_tag, "hello\nworld");
         assert_eq!(plain.lang_name(), "plain");
         assert!(!plain.is_pending());
@@ -59,18 +59,45 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
 
     // Unrecognized code paths and language tags resolve to `Lang::AUTO` (`"auto"`).
     for auto_path in [
-        "src/effect.blood", "src/kernel.mojo", "src/main.odin", "src/Basic.lean",
-        "prisma/schema.prisma", "policy.cue", "scripts/build.nu", "src/main.v", "config.kdl",
-        "scene.ron", "wit/world.wit", "rpc.capnp", "rtl/alu.sv", "app.coffee", "app.cr",
-        "main.d", "Main.hx", "init.luau", "sources/coin.move", "src/Main.purs", "app.raku",
-        "views/page.templ", "src/hello.🔥",
+        "src/effect.blood", "rpc.capnp", "src/Main.purs", "src/grammar.jison", "views/page.soy",
+        "src/app.wy",
     ] {
         assert_eq!(lang_for_path(auto_path), Some("auto"), "{auto_path}");
     }
     for (dedicated_path, expected_lang) in [
+        ("templates/home.twig", "twig"),
+        ("Templates/HOME.TWIG", "twig"),
+        ("src/Module.bsl", "bsl"),
+        ("src/Query.1c", "bsl"),
+        ("src/Report.sdbl", "sdbl"),
+        ("resources/views/home.blade.php", "blade"),
+        ("templates/email.jinja", "jinja"),
+        ("templates/email.jinja2", "jinja"),
+        ("templates/email.j2", "jinja"),
+        ("themes/shop.liquid", "liquid"),
+        ("views/card.hbs", "handlebars"),
+        ("views/card.handlebars", "handlebars"),
+        ("views/index.haml", "haml"),
+        ("views/index.pug", "pug"),
+        ("views/index.erb", "erb"),
+        ("views/index.cshtml", "razor"),
+        ("views/page.templ", "templ"),
+        ("src/kernel.mojo", "python"),
+        ("src/main.odin", "odin"),
+        ("src/Basic.lean", "lean"),
+        ("prisma/schema.prisma", "prisma"),
+        ("policy.cue", "cue"),
+        ("scripts/build.nu", "nushell"),
+        ("src/main.v", "v"),
+        ("config.kdl", "kdl"),
+        ("scene.ron", "rust"),
+        ("wit/world.wit", "wit"),
         ("shaders/blur.wgsl", "wgsl"),
         ("math/solve.jl", "julia"),
         ("contracts/Vault.sol", "solidity"),
+        ("refs.bib", "bibtex"),
+        ("REFS.BIB", "bibtex"),
+        ("refs.bibtex", "bibtex"),
         ("assets/icon.svg", "xml"),
         ("ASSETS/ICON.SVG", "xml"),
         ("schema/feed.xsd", "xml"),
@@ -159,6 +186,70 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
     s.evict();
     assert!(s.is_evicted());
     assert_eq!(s.memory_bytes(), 0);
+}
+
+#[test]
+fn syntax_session_for_path_highlights_bib_files_as_bibtex() {
+    let src = "@article{demo,\n  author = {Kim},\n  title = {Test},\n  year = {2026}\n}";
+    assert_eq!(lang_for_path("refs.bib"), Some("bibtex"));
+    assert_eq!(lang_for_path("refs.BIB"), Some("bibtex"));
+    assert_eq!(lang_for_path("dir\\refs.bib"), Some("bibtex"));
+    assert_eq!(lang_for_path("refs.bibtex"), Some("bibtex"));
+    assert_eq!(lang_for_path("refs.bib~"), None);
+    assert_eq!(lang_for_path(".bib"), None);
+
+    let mut by_path = SyntaxSession::for_path("refs.bib", src);
+    let mut by_alias = SyntaxSession::new(Some("bib"), src);
+    let mut by_name = SyntaxSession::new(Some("bibtex"), src);
+    assert_eq!(by_path.lang_name(), "bibtex");
+    assert_eq!(by_alias.lang_name(), "bibtex");
+    assert_eq!(by_name.lang_name(), "bibtex");
+    by_path.flush();
+    by_alias.flush();
+    by_name.flush();
+
+    let mut total_spans = 0usize;
+    for line in 0..src.lines().count() {
+        let p = by_path.line_highlights(line).unwrap();
+        let a = by_alias.line_highlights(line).unwrap();
+        let n = by_name.line_highlights(line).unwrap();
+        assert_eq!(p.status, LineStatus::Ready);
+        assert_eq!(p.highlights, a.highlights, "line {line} differs from `bib` alias");
+        assert_eq!(p.highlights, n.highlights, "line {line} differs from `bibtex` name");
+        total_spans += p.highlights.len();
+    }
+    assert!(total_spans > 0, "expected non-empty BibTeX highlight spans");
+
+    {
+        use crate::diff::{DiffState, FileDiff, LineRef, Side};
+        let bib_diff = DiffState::new(vec![FileDiff::from_texts("refs.bib", "", src)]);
+        assert!(
+            !bib_diff
+                .line_highlights(0, LineRef::new(Side::New, 1), "@article{demo,")
+                .runs
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn syntax_session_disabled_imba_and_marko_stay_plain_and_finish() {
+    for (path, src) in [("src/app.imba", "<[----"), ("src/components/card.marko", "<a ==\x0c")] {
+        let mut s = SyntaxSession::for_path(path, src);
+        assert_eq!(s.lang_name(), "plain", "{path}");
+        s.flush();
+    }
+    for (lang, src) in [
+        ("markdown", "```imba\n<[----\n```\n"),
+        ("markdown", "```marko\n<a ==\x0c\n```\n"),
+        ("mdx", "```imba\n<[----\n```\n"),
+        ("mdx", "```marko\n<a ==\x0c\n```\n"),
+    ] {
+        let mut s = SyntaxSession::new(Some(lang), src);
+        assert_eq!(s.lang_name(), lang);
+        s.flush();
+        let _ = Highlighter::builtin().highlight(Some(lang), src);
+    }
 }
 
 #[test]

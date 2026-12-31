@@ -52,6 +52,25 @@ impl From<RgbaError> for ImageError {
     }
 }
 
+#[derive(Debug)]
+#[must_use = "dropping an unfulfilled ImageSlot immediately fails the reserved Image"]
+pub struct ImageSlot {
+    _private: (),
+}
+
+impl ImageSlot {
+    #[inline]
+    pub fn is_wanted(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn load(self, _bytes: impl Into<Arc<[u8]>>) {}
+
+    #[inline]
+    pub fn fail(self, _err: ImageError) {}
+}
+
 pub struct ImageCache {
     default_limits: ImageLimits,
 }
@@ -76,6 +95,16 @@ impl ImageCache {
     }
 
     #[inline]
+    pub fn with_persistent_cache(self, _cache: crate::PersistentCache) -> Self {
+        self
+    }
+
+    #[inline]
+    pub fn persistent_cache(&self) -> Option<&crate::PersistentCache> {
+        None
+    }
+
+    #[inline]
     pub fn evict(&self, _id: ImageId) -> bool {
         false
     }
@@ -94,7 +123,33 @@ impl ImageCache {
     }
 
     #[inline]
+    pub fn set_default_svg_fonts(_options: &crate::SvgRasterOptions) -> Result<(), ImageError> {
+        Err(ImageError("SVG images need rune's `svg` feature".into()))
+    }
+
+    #[inline]
     pub fn rgba(&self, _width: u32, _height: u32, _bytes: impl Into<Arc<[u8]>>) -> Image {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn rgba_keyed(
+        &self,
+        _key: ImageId,
+        _width: u32,
+        _height: u32,
+        _bytes: impl Into<Arc<[u8]>>,
+    ) -> Image {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn rgba_animated_keyed(
+        &self,
+        _key: ImageId,
+        _animation: crate::AnimatedRgba,
+        _limits: ImageLimits,
+    ) -> Image {
         Image::disabled()
     }
 
@@ -117,6 +172,43 @@ impl ImageCache {
         _bytes: impl Into<Arc<[u8]>>,
     ) -> Result<(), RgbaError> {
         Err(RgbaError::WorkerStopped)
+    }
+
+    #[inline]
+    pub fn reserve_keyed(&self, _key: ImageId) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
+    }
+
+    #[inline]
+    pub fn reserve_keyed_with_limits(
+        &self,
+        _key: ImageId,
+        _limits: ImageLimits,
+    ) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
+    }
+
+    #[inline]
+    pub fn reserve_keyed_resized(
+        &self,
+        _key: ImageId,
+        _size_pt: [f32; 2],
+        _scale: f32,
+        _fit: SurfaceFit,
+    ) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
+    }
+
+    #[inline]
+    pub fn reserve_keyed_resized_with_limits(
+        &self,
+        _key: ImageId,
+        _size_pt: [f32; 2],
+        _scale: f32,
+        _fit: SurfaceFit,
+        _limits: ImageLimits,
+    ) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
     }
 
     #[inline]
@@ -165,6 +257,64 @@ impl ImageCache {
     ) -> Image
     where
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent<F>(&self, _key: ImageId, _fetcher: F) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent_with_limits<F>(
+        &self,
+        _key: ImageId,
+        _limits: ImageLimits,
+        _fetcher: F,
+    ) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent_scaled<F>(
+        &self,
+        _key: ImageId,
+        _size_pt: f32,
+        _scale: f32,
+        _fetcher: F,
+    ) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent_scaled_with_limits<F>(
+        &self,
+        _key: ImageId,
+        _size_pt: f32,
+        _scale: f32,
+        _limits: ImageLimits,
+        _fetcher: F,
+    ) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
     {
         Image::disabled()
     }
@@ -343,7 +493,7 @@ impl ImageCache {
     pub fn url_set(&self, sources: &[(&str, u32)], size_pt: f32, scale: f32) -> Image {
         let need = (size_pt * scale).ceil();
         let mut sorted = sources.to_vec();
-        sorted.sort_by_key(|s| s.1);
+        rune_core::sort::sort_by_u64_key_stable(&mut sorted, |s| u64::from(s.1));
         let Some(&(url, _)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
             return Image::disabled_with_url(Some(Arc::from("")), None);
         };
@@ -509,6 +659,11 @@ pub(crate) mod image {
 
         #[inline]
         pub fn frame_rgba(&self, _index: usize) -> Option<FrameRgba> {
+            None
+        }
+
+        #[inline]
+        pub fn frames_rgba(&self) -> Option<crate::FrameRgbaIter> {
             None
         }
 

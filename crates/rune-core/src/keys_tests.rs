@@ -193,12 +193,21 @@ fn is_command_chord_matches_platform_alt_and_altgr_conventions() {
 }
 
 #[test]
-fn edit_command_recognizes_shift_insert_paste_off_macos_only() {
+fn edit_command_recognizes_shift_and_ctrl_insert_off_macos_only() {
     let ins = |mods: Mods| KeyEvent { key: Key::Insert, mods };
+    // On macOS/iOS hosts, `cmd` alongside `ctrl` repeats `logo` (`PRIMARY | SUPER` off macOS);
+    // on Linux, Windows, and wasm32 hosts, `ctrl` + `cmd` folds to `PRIMARY`.
+    let ctrl_cmd_copy = if cfg!(any(target_os = "macos", target_os = "ios")) {
+        [None, None, None]
+    } else {
+        [None, Some('c'), Some('c')]
+    };
     let cases = [
-        // Shift+Insert pastes on Windows and Linux, never on macOS.
+        // Shift+Insert pastes and Ctrl+Insert copies on Windows and Linux, never on macOS.
         (ins(Mods { shift: true, ..Mods::default() }), [None, Some('v'), Some('v')]),
-        // Bare Insert is not a paste shortcut on any platform.
+        (ins(Mods { ctrl: true, ..Mods::default() }), [None, Some('c'), Some('c')]),
+        (ins(Mods { ctrl: true, cmd: true, ..Mods::default() }), ctrl_cmd_copy),
+        // Bare Insert is not an edit shortcut on any platform.
         (ins(Mods::default()), [None, None, None]),
         // Extra modifiers leave Insert for apps to bind.
         (ins(Mods { shift: true, ctrl: true, cmd: true, ..Mods::default() }), [None, None, None]),
@@ -206,7 +215,8 @@ fn edit_command_recognizes_shift_insert_paste_off_macos_only() {
         (ins(Mods { shift: true, cmd: true, ..Mods::default() }), [None, None, None]),
         (ins(Mods { shift: true, alt: true, ..Mods::default() }), [None, None, None]),
         (ins(Mods { shift: true, logo: true, ..Mods::default() }), [None, None, None]),
-        (ins(Mods { ctrl: true, cmd: true, ..Mods::default() }), [None, None, None]),
+        (ins(Mods { ctrl: true, alt: true, ..Mods::default() }), [None, None, None]),
+        (ins(Mods { ctrl: true, logo: true, ..Mods::default() }), [None, None, None]),
         (ins(Mods { alt: true, ..Mods::default() }), [None, None, None]),
         (ins(Mods { logo: true, ..Mods::default() }), [None, None, None]),
         // Existing Key::Command chords keep their rules on every platform.
@@ -214,6 +224,36 @@ fn edit_command_recognizes_shift_insert_paste_off_macos_only() {
         (KeyEvent { key: Key::Command('v'), mods: Mods { shift: true, ..Mods::default() } }, [None, None, None]),
         (KeyEvent { key: Key::Command('z'), mods: Mods { shift: true, ..Mods::default() } }, [Some('z'), Some('z'), Some('z')]),
         (KeyEvent { key: Key::Command('v'), mods: Mods { alt: true, ..Mods::default() } }, [None, None, None]),
+    ];
+    for (ev, want) in cases {
+        for (idx, platform) in PLATFORMS.into_iter().enumerate() {
+            assert_eq!(
+                ev.edit_command_on(platform),
+                want[idx],
+                "{ev:?} on {platform:?}"
+            );
+        }
+        assert_eq!(ev.edit_command(), ev.edit_command_on(KeyPlatform::current()), "{ev:?}");
+    }
+}
+
+#[test]
+fn edit_command_recognizes_shift_delete_off_macos_only() {
+    let del = |mods: Mods| KeyEvent { key: Key::Delete, mods };
+    let cases = [
+        // Shift+Delete cuts on Windows and Linux, never on macOS.
+        (del(Mods { shift: true, ..Mods::default() }), [None, Some('x'), Some('x')]),
+        // Bare Delete is not a cut shortcut on any platform.
+        (del(Mods::default()), [None, None, None]),
+        // Extra or non-Shift modifiers leave Delete out of edit_command.
+        (del(Mods { shift: true, ctrl: true, cmd: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, ctrl: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, cmd: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, alt: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, logo: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { ctrl: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { alt: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { logo: true, ..Mods::default() }), [None, None, None]),
     ];
     for (ev, want) in cases {
         for (idx, platform) in PLATFORMS.into_iter().enumerate() {

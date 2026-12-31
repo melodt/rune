@@ -4,6 +4,9 @@
 [test-groups.heavy-gpu-burst]
 max-threads = 1
 
+[test-groups.macos-gpu]
+max-threads = 1
+
 [profile.default]
 retries = 0
 fail-fast = false
@@ -18,6 +21,26 @@ final-status-level = "flaky"
 filter = 'binary(macos_harness)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Compiles and WARP-JITs 9 full uber, classic, and dual-source pipelines across 2 WARP devices.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "windows")'
+filter = '(binary(render_core) & test(warp_spatial_lcd_mixed_rows_paint_non_blank)) | (binary(render_suites) & test(compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clean))'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Runs 512 fling steps across 3 runtimes and 4 scale factors (6,144 frames) with runtime crates at
+# opt-level = 0 (~36 s uncontended, ~51-60+ s under parallel CI load).
+[[profile.default.overrides]]
+filter = 'binary(runtime_paint) & test(virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across_scales)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Serialize macOS GPU tests in one group so concurrent Metal submissions do not hit watchdog hangs.
+# Listed before `heavy-gpu-burst` so macOS burst tests share `macos-gpu` instead of running in a
+# separate 1-thread group alongside other macOS GPU tests.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(rune-gpu) | package(rune-render-core) | package(rune-render-fx) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
+test-group = 'macos-gpu'
+
 # Serialize heavy GPU burst tests so concurrent Metal submissions do not hit watchdog hangs.
 [[profile.default.overrides]]
 filter = 'test(/(plan_frame_tests::(cached_target_count_cap|high_layer_count_burst)|framebuffer_tests::layer_host_recovers_from_simulated_gpu_loss)/)'
@@ -31,6 +54,20 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 leak-timeout = "1s"
 status-level = "skip"
 final-status-level = "slow"
+
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "windows")'
+filter = '(binary(render_core) & test(warp_spatial_lcd_mixed_rows_paint_non_blank)) | (binary(render_suites) & test(compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clean))'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'binary(runtime_paint) & test(virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across_scales)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(rune-gpu) | package(rune-render-core) | package(rune-render-fx) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
+test-group = 'macos-gpu'
 
 [[profile.ci.overrides]]
 filter = 'test(/(plan_frame_tests::(cached_target_count_cap|high_layer_count_burst)|framebuffer_tests::layer_host_recovers_from_simulated_gpu_loss)/)'

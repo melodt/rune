@@ -5,6 +5,7 @@
 use super::*;
 #[doc(hidden)] pub mod focused;
 #[doc(hidden)] pub mod scroll;
+#[doc(hidden)] pub mod smart_period;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandDispatch {
@@ -70,9 +71,11 @@ impl RuntimeCore {
         commands: &crate::edit::KeyCommands,
         one: &mut Tx,
     ) -> input::KeyOutcome {
-        let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
+        let visual_guard = crate::Tx::scope_input_visual(self.focused_input_visual_for(None));
+        let before_period = self.edit.pending_period_space;
         let outcome = self.route_key_inner(app, ev, repeat, commands, one);
-        one.replace_input_visual(prev_visual);
+        smart_period::clear_if_unconsumed(&mut self.edit.pending_period_space, before_period);
+        drop(visual_guard);
         outcome
     }
 
@@ -99,6 +102,7 @@ impl RuntimeCore {
         if self.composing(app) || self.focused_input().is_none() || commands.cmds.is_empty() {
             return Ignored;
         }
+        self.edit.pending_period_space = None;
         let read_only = self.focused_input_read_only();
         if self.run_focused_edit_commands(app, &commands.cmds, read_only, one) { Handled } else { Ignored }
     }
@@ -120,9 +124,7 @@ impl RuntimeCore {
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
         let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
-        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && focus::navigates(ev) {
-            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-        }
+        self.note_nav_key(ev, one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta());
         // With no focused element, app-owned navigation (e.g. a toolbar)
         // gets first refusal before Rune starts a new Tab traversal.
         let app_first = self.kbd.focus.path().is_none();
@@ -139,7 +141,7 @@ impl RuntimeCore {
             self.cancel_pending_keymap();
             return Handled;
         }
-        if !repeat && !composing && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
+        if !repeat && !composing && !app.playground_typing() && !self.focus_claims_menu_keys() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
@@ -234,7 +236,8 @@ impl RuntimeCore {
     ) -> input::KeyOutcome {
         use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
-        if self.element_key(app, ev, one, layer_scope) { return Handled; }
+        if self.element_key(app, ev, one, layer_scope) { let _ = one.take_cold(|c| &mut c.defer_to_menu); return Handled; }
+        if one.take_cold(|c| &mut c.defer_to_menu) { return self.finish_deferred_menu_key(app, ev, repeat, one); }
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
         if self.playground_nav(app, ev, one) { return Handled; }
         if self.focused_input().is_some() {
@@ -257,7 +260,8 @@ impl RuntimeCore {
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
-        // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
+        // Inside a list item or code block, Tab (and Shift+Tab in nested lists) edits unless
+        // the field opts out via `El::indent_with_tab(false)`.
         if !ext_mod && self.try_focused_tab_edit(app, ev, read_only, key_platform, one) {
             return Handled;
         }
@@ -275,7 +279,7 @@ impl RuntimeCore {
                 focus::FocusKeyOutcome::Ignored => {}
             }
         }
-        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && (self.kbd.shift_insert_pastes || !matches!(ev.key, crate::edit::Key::Insert)) && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
@@ -326,9 +330,9 @@ impl RuntimeCore {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
         }
-        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
+        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_fallback_menu_shortcut(app, ev, one) { return Handled; }
         one.physical_key = None;
-        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && (self.kbd.shift_insert_pastes || !matches!(ev.key, crate::edit::Key::Insert)) && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
@@ -358,21 +362,22 @@ impl RuntimeCore {
         key_platform: crate::KeyPlatform,
         one: &mut Tx,
     ) -> bool {
-        if ev.key == crate::edit::Key::Tab
-            && !ev.mods.cmd
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && !read_only
-            && self.focused_input().is_some_and(|i| {
-                !i.single_line
-                    && !i.edit.is_secure()
-                    && (i.edit.selection_in_list() || (!ev.mods.shift && i.edit.active_block() == crate::edit::Block::Code))
-            })
-        {
-            let layout = self.focused_layout();
-            return self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one);
+        if ev.key != crate::edit::Key::Tab || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || read_only || self.focused_input_disabled() {
+            return false;
         }
-        false
+        let Some(i) = self.focused_input().filter(|i| i.indent_with_tab && !i.single_line && !i.edit.is_secure()) else {
+            return false;
+        };
+        #[cfg(feature = "text-edit")]
+        let handles = i.access.as_ref().and_then(|a| a(app.states())).is_some_and(|e| {
+            !e.is_secure() && !e.is_plain()
+                && if ev.mods.shift { e.can_outdent_list() } else { e.selection_in_list() || e.active_block() == crate::edit::Block::Code }
+        });
+        #[cfg(not(feature = "text-edit"))]
+        let handles = { let _ = i; false };
+        if !handles { return false; }
+        let layout = self.focused_layout();
+        self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -393,17 +398,15 @@ impl RuntimeCore {
         {
             return true;
         }
+        let edit_cmd = ev.edit_command_on(key_platform);
         let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
-            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
+            || (ext_mod && (matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)) || edit_cmd.is_some()))
         {
             false
         } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
             true
-        } else if !ext_mod
-            && (matches!(&ev.key, crate::edit::Key::Command(_))
-                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
-        {
-            match ev.edit_command_on(key_platform) {
+        } else if !ext_mod && (matches!(&ev.key, crate::edit::Key::Command(_)) || edit_cmd.is_some()) {
+            match edit_cmd {
                 Some('a') => true,
                 Some('z') => !read_only,
                 Some('y') => !read_only && !mac,
@@ -414,7 +417,7 @@ impl RuntimeCore {
             match &ev.key {
                 crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
                 | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
-                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
+                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward | crate::edit::Key::Dead(_) => false,
                 // Alt+Space is the window menu's, so a field leaves it to the shell.
                 _ if ev.is_window_menu_chord_on(key_platform) => false,
                 _ => !ev.is_command_chord_on(key_platform),
@@ -427,17 +430,7 @@ impl RuntimeCore {
             }
             let single_line = self.focused_input().is_some_and(|i| i.single_line);
             let cause = self.edit.key_cause_override.unwrap_or_else(|| focused::key_input_cause(ev, key_platform, single_line));
-            let layout = self.focused_layout();
-            if self.with_focused(
-                app,
-                cause,
-                |e| {
-                    let view = layout.as_ref().map(TextLayout::view);
-                    let flow = view.as_ref().map(|f| crate::text::EditFlowRef(f));
-                    if read_only { e.key_in_read_only_on(ev, flow, key_platform) } else { e.key_in_on(ev, flow, key_platform) }
-                },
-                one,
-            ) {
+            if self.dispatch_focused_key_with_period(app, ev, read_only, key_platform, ext_mod, cause, one) {
                 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
                 if ev.edit_command_on(key_platform) == Some('a') {
                     self.primary_selection_changed();
@@ -455,6 +448,7 @@ impl RuntimeCore {
         commit_content: bool,
         one: &mut Tx,
     ) -> (bool, bool) {
+        self.edit.pending_period_space = None;
         let hook = self.focused_input().and_then(|i| i.paste.clone());
         let own_pills = content.has_own_pills();
         let mut field_accepted = false;
@@ -505,8 +499,8 @@ impl RuntimeCore {
             return false;
         };
         let focused_secure = self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                .any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+                .any(|k| self.tree.node(k).is_secure())
         });
         let cause = if cut { crate::InputCause::Cut } else { crate::InputCause::Other };
         self.with_focused_state(app, cause, |mut state, access, tx| {
@@ -571,21 +565,20 @@ impl RuntimeCore {
         let (before, visual) = match (&access, can_read_live) {
             (Some(access), true) => {
                 let Some(edit) = access(app.states()) else { return false };
-                let before = need_before
-                    .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
-                    .flatten();
+                let before = (need_before && self.kbd.focus.path().is_some())
+                    .then(|| selection::caret::CaretFollowCheck::new(String::new(), edit));
                 (before, self.focused_input_visual_for(Some(edit)))
             }
             _ => {
-                let before = need_before
-                    .then(|| Some(selection::caret::CaretFollowCheck::new(self.kbd.focus.owned()?, &self.focused_input()?.edit)))
+                let before = (need_before && self.kbd.focus.path().is_some())
+                    .then(|| self.focused_input().map(|inp| selection::caret::CaretFollowCheck::new(String::new(), &inp.edit)))
                     .flatten();
                 (before, self.focused_input_visual_for(None))
             }
         };
-        let prev_visual = one.replace_input_visual(visual);
+        let visual_guard = crate::Tx::scope_input_visual(visual);
         let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
-            let Some(edit) = access(app.states()) else { one.replace_input_visual(prev_visual); return false; };
+            let Some(edit) = access(app.states()) else { return false; };
             let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
             let saved = selection::click::SavedEditOverrides::apply(edit, overrides);
             let guard = selection::click::StateOverrideGuard::new(app, access, saved);
@@ -593,12 +586,16 @@ impl RuntimeCore {
         } else {
             Tx::took(f(app.states(), ev, one), one)
         };
-        one.replace_input_visual(prev_visual);
+        drop(visual_guard);
         if !took {
             return false;
         }
         if self.focused_input_local_only() { one.local_only = true; }
-        if !one.live_only && let Some(check) = before {
+        if !one.live_only
+            && let Some(mut check) = before
+            && let Some(path) = self.kbd.focus.owned()
+        {
+            check.path = path;
             self.edit.caret_follow_check = Some(check);
         }
         self.edit.caret_blink.activity();
@@ -608,10 +605,10 @@ impl RuntimeCore {
     fn focused_page_lines(&self, layout: Option<&TextLayout>) -> usize {
         const DEFAULT_PAGE_LINES: usize = 10;
         let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
-        let view_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .find(|&k| self.tree.nodes[k].scroll.is_some())
-            .map(|k| self.tree.nodes[k].local.h)
-            .unwrap_or_else(|| self.tree.nodes[i].local.h);
+        let view_h = std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .find(|&k| self.tree.node(k).scroll.is_some())
+            .map(|k| self.node_h(self.tree.node(k)))
+            .unwrap_or_else(|| self.node_h(self.tree.node(i)));
         if !view_h.is_finite() || view_h <= 1.0 {
             return DEFAULT_PAGE_LINES;
         }
@@ -709,7 +706,7 @@ impl RuntimeCore {
         };
         let Some(access) = access else { return false };
         let use_rev_change = !app_closure && !secure;
-        let Some((saved_overrides, before_fp, before_rev, before_sel)) = access(app.states()).map(|edit| {
+        let Some((saved_overrides, before_fp, before_rev, before_sel, before_composing)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
@@ -717,7 +714,7 @@ impl RuntimeCore {
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
             let before_fp = (change.is_some() && !use_rev_change).then(|| edit.text_fingerprint());
             let before_rev = edit.content_revision();
-            (saved, before_fp, before_rev, edit.caret_stamp())
+            (saved, before_fp, before_rev, edit.caret_stamp(), edit.is_composing())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -745,8 +742,13 @@ impl RuntimeCore {
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             ran_cb = true;
         }
-        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
-        if let Some((after_sel, _has_sel)) = after && !before_sel.same_carets(&after_sel) {
+        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection(), e.is_composing()));
+        let after_composing = after.as_ref().is_none_or(|(_, _, c)| *c);
+        // Preedit skips `on_input_change`, so keep pinned edges riding animated multi-line wraps.
+        if animate_layout && !single_line && !ran_cb && !out.submit && after.is_some() && (before_composing || after_composing) {
+            tx.follow_edge();
+        }
+        if let Some((after_sel, _has_sel, _)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
                 if ran_cb { tx.chain_step(|tx| selection_change(app.states(), tx)); } else { selection_change(app.states(), tx); }
                 ran_cb = true;
@@ -756,6 +758,7 @@ impl RuntimeCore {
                 self.primary_selection_changed();
             }
         }
+        let had_copy = out.copy.is_some();
         if let Some(c) = out.copy {
             tx.copy(c);
         }
@@ -787,6 +790,8 @@ impl RuntimeCore {
                 return false;
             }
         }
+        self.kbd.pure_focused_edit = !app_closure && !ran_cb && !out.blur && !out.submit
+            && !delegated_default && !had_copy && !before_composing && !after_composing;
         if field_local && !delegated_default {
             tx.local_only = true;
         }

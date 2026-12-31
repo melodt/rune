@@ -1,9 +1,9 @@
 //! Wayland protocol state, global registry bindings, and core `Dispatch` implementations.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_output::WlOutput;
@@ -22,6 +22,8 @@ use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::Zw
 use rune_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 #[cfg(feature = "wayland-full")]
 use rune_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+#[cfg(feature = "wayland-full")]
+use rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 #[cfg(feature = "wayland-full")]
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -43,6 +45,8 @@ use super::output::{OutputData, OutputInfo, remove_monitor, same_output, upsert_
 #[cfg(feature = "wayland-full")]
 use super::seat::gestures::{PinchGestureData, PinchState};
 use super::seat::serial::WaylandSerialTracker;
+#[cfg(feature = "wayland-full")]
+use super::seat::teardown_seat_tablet;
 use super::seat::{
     SeatData, SeatState, teardown_seat_keyboard, teardown_seat_pointer, teardown_seat_touch,
 };
@@ -90,6 +94,8 @@ pub(crate) fn reset_pinch_for_window(data: &PinchGestureData, closed_id: WindowI
 /// Central mutable Wayland protocol state dispatched by `EventQueue<WaylandState>`.
 pub(crate) struct WaylandState {
     pub(crate) compositor: Option<WlCompositor>,
+    pub(crate) subcompositor_name: Option<u32>,
+    pub(crate) has_subcompositor: Arc<AtomicBool>,
     pub(crate) shm: Option<WlShm>,
     pub(crate) xdg_wm_base: Option<XdgWmBase>,
     pub(crate) decoration_manager: Option<ZxdgDecorationManagerV1>,
@@ -105,23 +111,28 @@ pub(crate) struct WaylandState {
     #[cfg(feature = "wayland-full")]
     pub(crate) pointer_gestures: Option<ZwpPointerGesturesV1>,
     #[cfg(feature = "wayland-full")]
+    pub(crate) tablet_manager: Option<(u32, ZwpTabletManagerV2)>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(crate) xdg_activation: Option<XdgActivationV1>,
     #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) color: Arc<Mutex<super::color::ColorManagerShared>>,
     pub(crate) xdg_output_manager: Option<(u32, ZxdgOutputManagerV1)>,
 
     pub(crate) monitors: Arc<Mutex<Vec<OutputInfo>>>,
     pub(crate) outputs_generation: Arc<AtomicU64>,
     pub(crate) serial_tracker: Arc<Mutex<WaylandSerialTracker>>,
-    pub(crate) seats: HashMap<ObjectId, SeatState>,
-    pub(crate) windows: HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
-    pub(crate) closed_flags: HashMap<WindowId, Arc<AtomicBool>>,
-    pub(crate) redraw_flags: HashMap<WindowId, Arc<AtomicBool>>,
+    pub(crate) seats: FxHashMap<ObjectId, SeatState>,
+    pub(crate) seats_activated: bool,
+    pub(crate) windows: FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    pub(crate) closed_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
+    pub(crate) redraw_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
 
     pub(crate) events_sink: EventSink,
     pub(crate) timer_queue: TimerQueue,
-    pub(crate) repeat_timer_seats: HashMap<TimerId, ObjectId>,
+    pub(crate) repeat_timer_seats: FxHashMap<TimerId, ObjectId>,
     #[cfg(feature = "wayland-full")]
     pub(crate) device_events: DeviceEvents,
     pub(crate) dispatched_events: bool,
@@ -132,6 +143,8 @@ impl WaylandState {
     pub(crate) fn new() -> Self {
         Self {
             compositor: None,
+            subcompositor_name: None,
+            has_subcompositor: Arc::new(AtomicBool::new(false)),
             shm: None,
             xdg_wm_base: None,
             decoration_manager: None,
@@ -147,21 +160,26 @@ impl WaylandState {
             #[cfg(feature = "wayland-full")]
             pointer_gestures: None,
             #[cfg(feature = "wayland-full")]
+            tablet_manager: None,
+            #[cfg(feature = "wayland-full")]
             text_input_manager: None,
             xdg_activation: None,
             #[cfg(feature = "wayland-full")]
             toplevel_icon_manager: None,
+            #[cfg(feature = "wayland-full")]
+            color: Arc::new(Mutex::new(super::color::ColorManagerShared::default())),
             xdg_output_manager: None,
             monitors: Arc::new(Mutex::new(Vec::new())),
             outputs_generation: Arc::new(AtomicU64::new(1)),
             serial_tracker: Arc::new(Mutex::new(WaylandSerialTracker::default())),
-            seats: HashMap::new(),
-            windows: HashMap::new(),
-            closed_flags: HashMap::new(),
-            redraw_flags: HashMap::new(),
+            seats: FxHashMap::default(),
+            seats_activated: false,
+            windows: FxHashMap::default(),
+            closed_flags: FxHashMap::default(),
+            redraw_flags: FxHashMap::default(),
             events_sink: EventSink::new(),
             timer_queue: TimerQueue::default(),
-            repeat_timer_seats: HashMap::new(),
+            repeat_timer_seats: FxHashMap::default(),
             #[cfg(feature = "wayland-full")]
             device_events: DeviceEvents::default(),
             dispatched_events: true,
@@ -183,23 +201,31 @@ impl WaylandState {
         })
     }
 
-    /// Collects configured windows with a pending redraw and no in-flight frame callback,
-    /// clearing each returned window's redraw flag and consuming any completed callback latch.
+    /// Collects configured windows with a pending redraw and no in-flight frame callback into
+    /// `out` (clearing `out` first), clearing each returned window's redraw flag and consuming any
+    /// completed callback latch.
+    pub(crate) fn take_ready_redraws_into(&self, out: &mut Vec<WindowId>) {
+        out.clear();
+        for (&wid, flag) in &self.redraw_flags {
+            if !flag.load(Ordering::Acquire) {
+                continue;
+            }
+            let ready = self.windows.get(&wid).is_some_and(|w| {
+                w.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_redraw_ready()
+            });
+            if ready && flag.swap(false, Ordering::AcqRel) {
+                out.push(wid);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_ready_redraws(&self) -> Vec<WindowId> {
-        self.redraw_flags
-            .iter()
-            .filter_map(|(&wid, flag)| {
-                if !flag.load(Ordering::Acquire) {
-                    return None;
-                }
-                let ready = self.windows.get(&wid).is_some_and(|w| {
-                    w.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take_redraw_ready()
-                });
-                (ready && flag.swap(false, Ordering::AcqRel)).then_some(wid)
-            })
-            .collect()
+        let mut ready_windows = Vec::new();
+        self.take_ready_redraws_into(&mut ready_windows);
+        ready_windows
     }
 
     /// Destroys Wayland protocol objects for every already-dropped window, returning removed
@@ -234,6 +260,10 @@ impl WaylandState {
                     }
                 }
                 #[cfg(feature = "wayland-full")]
+                if let Some(ts) = seat.tablet_seat.as_mut() {
+                    ts.on_window_closed(id);
+                }
+                #[cfg(feature = "wayland-full")]
                 if let Some(ti) = seat.text_input.as_mut() {
                     ti.on_window_closed(id);
                 }
@@ -252,21 +282,28 @@ impl WaylandState {
         removed
     }
 
-    /// Synchronizes dirty window cursor/IME changes onto live pointers and text-inputs.
-    pub(crate) fn sync_dirty_window_state(&mut self, qh: &QueueHandle<Self>) {
-        let dirty_wins: Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)> = self
-            .windows
-            .iter()
-            .filter_map(|(&id, w)| {
+    /// Synchronizes dirty window cursor/IME changes onto live pointers and text-inputs, reusing
+    /// caller-owned scratch `dirty_wins` across turns.
+    pub(crate) fn sync_dirty_window_state_into(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        dirty_wins: &mut Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)>,
+    ) {
+        dirty_wins.clear();
+        for (&id, w) in &self.windows {
+            let dirty = {
                 let st = w.lock().unwrap();
                 #[cfg(feature = "wayland-full")]
                 let dirty = st.cursor_dirty || st.ime_config_dirty || st.ime_cursor_dirty;
                 #[cfg(not(feature = "wayland-full"))]
                 let dirty = st.cursor_dirty;
-                dirty.then(|| (id, Arc::clone(w)))
-            })
-            .collect();
-        for (wid, win) in dirty_wins {
+                dirty
+            };
+            if dirty {
+                dirty_wins.push((id, Arc::clone(w)));
+            }
+        }
+        for (wid, win) in dirty_wins.drain(..) {
             #[cfg(feature = "wayland-full")]
             let (
                 cursor_dirty,
@@ -328,6 +365,16 @@ impl WaylandState {
                                 );
                             }
                         }
+                    }
+                    #[cfg(feature = "wayland-full")]
+                    if let Some(ts) = seat.tablet_seat.as_mut() {
+                        ts.sync_cursor_for_window(
+                            wid,
+                            &cursor,
+                            visible,
+                            self.cursor_shape_manager.as_ref(),
+                            qh,
+                        );
                     }
                 }
             }
@@ -444,6 +491,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
+                "wl_subcompositor" => {
+                    state.subcompositor_name = Some(name);
+                    state.has_subcompositor.store(true, Ordering::Release);
+                }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
@@ -491,10 +542,24 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.pointer_gestures = Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 #[cfg(feature = "wayland-full")]
+                "zwp_tablet_manager_v2" => {
+                    let mgr: ZwpTabletManagerV2 = registry.bind(name, version.min(1), qh, ());
+                    if state.seats_activated {
+                        for seat in state.seats.values_mut() {
+                            seat.ensure_tablet_seat(Some(&mgr), qh);
+                        }
+                    }
+                    if let Some((_, old)) = state.tablet_manager.replace((name, mgr)) {
+                        old.destroy();
+                    }
+                }
+                #[cfg(feature = "wayland-full")]
                 "zwp_text_input_manager_v3" => {
                     let mgr: ZwpTextInputManagerV3 = registry.bind(name, version.min(1), qh, ());
-                    for seat in state.seats.values_mut() {
-                        seat.ensure_text_input(Some(&mgr), qh);
+                    if state.seats_activated {
+                        for seat in state.seats.values_mut() {
+                            seat.ensure_text_input(Some(&mgr), qh);
+                        }
                     }
                     state.text_input_manager = Some(mgr);
                 }
@@ -504,6 +569,11 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 #[cfg(feature = "wayland-full")]
                 "xdg_toplevel_icon_manager_v1" => {
                     state.toplevel_icon_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                #[cfg(feature = "wayland-full")]
+                "wp_color_manager_v1" => {
+                    let mgr = registry.bind(name, version.min(1), qh, ());
+                    state.color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bind(name, mgr);
                 }
                 "zxdg_output_manager_v1" => {
                     let mgr: ZxdgOutputManagerV1 = registry.bind(name, version.min(3), qh, ());
@@ -540,13 +610,31 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     #[cfg(not(feature = "wayland-full"))]
                     let seat_state = SeatState::new(name, seat);
                     #[cfg(feature = "wayland-full")]
-                    seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    if state.seats_activated {
+                        seat_state.ensure_tablet_seat(
+                            state.tablet_manager.as_ref().map(|(_, m)| m),
+                            qh,
+                        );
+                        seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    }
                     state.serial_tracker.lock().unwrap().on_seat_added(name);
                     state.seats.insert(seat_id, seat_state);
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.subcompositor_name == Some(name) {
+                    state.subcompositor_name = None;
+                    state.has_subcompositor.store(false, Ordering::Release);
+                }
+                #[cfg(feature = "wayland-full")]
+                if state.tablet_manager.as_ref().is_some_and(|(mname, _)| *mname == name)
+                    && let Some((_, mgr)) = state.tablet_manager.take()
+                {
+                    mgr.destroy();
+                }
+                #[cfg(feature = "wayland-full")]
+                state.color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_if_matching(name);
                 if state.xdg_output_manager.as_ref().is_some_and(|(mname, _)| *mname == name) {
                     if let Some((_, mgr)) = state.xdg_output_manager.take() {
                         mgr.destroy();
@@ -606,6 +694,8 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             }
                             ti.proxy.destroy();
                         }
+                        #[cfg(feature = "wayland-full")]
+                        teardown_seat_tablet(&mut seat, &state.windows, &mut state.events_sink);
                         teardown_seat_pointer(&mut seat, &state.windows, &mut state.events_sink);
                         teardown_seat_touch(&mut seat, &state.windows, &mut state.events_sink);
                         teardown_seat_keyboard(
@@ -624,5 +714,50 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_ready_redraws_is_zero_alloc_when_idle_and_tracks_multiple_flags() {
+        let mut state = WaylandState::new();
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let f1 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+        state.redraw_flags.insert(w1, Arc::clone(&f1));
+        state.redraw_flags.insert(w2, Arc::clone(&f2));
+        assert_eq!(state.redraw_flags.len(), 2);
+        assert!(state.redraw_flags.contains_key(&w1));
+        assert!(state.redraw_flags.contains_key(&w2));
+
+        let idle = state.take_ready_redraws();
+        assert!(idle.is_empty());
+        assert_eq!(idle.capacity(), 0);
+        assert!(!state.has_pending_redraws());
+
+        // A set flag whose window is absent (or not ready) must stay unswapped and not allocate.
+        f1.store(true, Ordering::Release);
+        let unready = state.take_ready_redraws();
+        assert!(unready.is_empty());
+        assert_eq!(unready.capacity(), 0);
+        assert!(f1.load(Ordering::Acquire));
+
+        let mut scratch = vec![WindowId(99); 4];
+        let (cap, ptr) = (scratch.capacity(), scratch.as_ptr());
+        state.take_ready_redraws_into(&mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!((scratch.capacity(), scratch.as_ptr()), (cap, ptr));
+
+        state.closed_flags.insert(w1, Arc::new(AtomicBool::new(false)));
+        assert!(state.closed_flags.remove(&w1).is_some());
+
+        assert!(state.redraw_flags.remove(&w1).is_some());
+        assert!(!state.redraw_flags.contains_key(&w1));
+        assert!(state.redraw_flags.contains_key(&w2));
+        assert_eq!(state.redraw_flags.len(), 1);
     }
 }

@@ -237,6 +237,13 @@ fn setup_meta_merge_and_effective_schemes_deduplicate() {
         merged.file_types[0].effective_prog_id(&merged.app_id),
         "com.acme.studio.doc"
     );
+    assert!(meta.family_prefix.is_empty());
+    assert!(merged.family_prefix.is_empty());
+    let opted = ProductSpec::new("Acme Studio", "com.acme.studio", "acme.exe", "2.3.4")
+        .with_family("com.acme.studio", vec!["com.acme.legacy".to_owned()]);
+    let round = SetupMeta::from_product(&opted).to_product();
+    assert_eq!(round.family_prefix, "com.acme.studio");
+    assert_eq!(round.family_ids, vec!["com.acme.legacy"]);
 }
 
 #[test]
@@ -569,6 +576,24 @@ fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() 
     let ed_out = sb.join("empty-deflate-dir");
     extract_zip_bytes(&empty_deflate_dir, &ed_out).unwrap();
     assert!(ed_out.join("dir").is_dir());
+
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+#[test]
+fn zip_rejects_overlong_and_overdeep_paths() {
+    let sb = std::env::temp_dir().join(format!("rune-zip-bounds-{}", std::process::id()));
+    std::fs::remove_dir_all(&sb).ok();
+
+    let over_depth = vec!["a"; 65].join("/");
+    let deep_zip = build_test_zip(&[(&over_depth, b"x")]);
+    let err = extract_zip_bytes(&deep_zip, &sb.join("deep")).expect_err("over-deep zip path");
+    assert!(err.contains("max depth"), "unexpected error: {err}");
+
+    let over_len = "a".repeat(4_097);
+    let long_zip = build_test_zip(&[(&over_len, b"x")]);
+    let err = extract_zip_bytes(&long_zip, &sb.join("long")).expect_err("over-long zip path");
+    assert!(err.contains("4096 bytes"), "unexpected error: {err}");
 
     std::fs::remove_dir_all(&sb).ok();
 }

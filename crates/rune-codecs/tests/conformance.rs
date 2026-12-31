@@ -455,6 +455,7 @@ fn png_metadata_split_idat_post_idat_exif_and_row_reader() {
         chrm: Some(chrm),
         phys: Some(phys),
         exif: Some(exif),
+        text: &[],
     };
     let enc = encode_rgba8_with_options(8, 6, &rgba, &opts).unwrap();
     let info = read_info(&enc, limits).unwrap();
@@ -699,7 +700,7 @@ fn real_repository_png_fixtures_decode_and_roundtrip() {
         }
     }
 
-    visit(&root.join("crates/rune/src/input/cursor"), limits, true, &mut decoded_count);
+    visit(&root.join("crates/rune-host/src/input/cursor"), limits, true, &mut decoded_count);
     visit(&root.join("crates/rune/tests/coretext"), limits, true, &mut decoded_count);
     visit(&root.join("site/public"), limits, false, &mut decoded_count);
     visit(&root.join("demo/fx"), limits, false, &mut decoded_count);

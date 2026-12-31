@@ -23,7 +23,8 @@
 //! - **Memory safety:** Every decode entrypoint validates [`DecodeLimits`] (dimensions, pixels,
 //!   byte budgets, and progressive scan count) before allocating output, strip, or coefficient
 //!   buffers, using fallible `try_reserve_exact` reservations. Single-scan `1×1` interleaved
-//!   baseline streams decode tile-by-tile on the stack with zero scratch heap allocations.
+//!   baseline streams decode tile-by-tile on the stack directly into caller slices (or via a
+//!   reusable `min(height, 8)`-row band buffer for owned and row-streamed outputs).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -42,6 +43,7 @@ mod idct_tests;
 mod info;
 mod markers;
 mod render;
+mod scale;
 mod scan;
 
 pub use color::UpsampleFilter;
@@ -55,10 +57,12 @@ pub use decode::decode_raw_with_options;
 pub use decode::decode_rgb8;
 pub use decode::decode_rgb8_into;
 pub use decode::decode_rgb8_into_with_options;
+pub use decode::decode_rgb8_rows;
 pub use decode::decode_rgb8_with_options;
 pub use decode::decode_rgba8;
 pub use decode::decode_rgba8_into;
 pub use decode::decode_rgba8_into_with_options;
+pub use decode::decode_rgba8_pixels;
 pub use decode::decode_rgba8_with_options;
 pub use error::DEFAULT_MAX_BYTES;
 pub use error::DEFAULT_MAX_DIMENSION;
@@ -73,3 +77,7 @@ pub use info::DensityUnit;
 pub use info::Encoding;
 pub use info::JfifInfo;
 pub use info::JpegInfo;
+pub use scale::IdctScale;
+pub use scale::decode_rgb8_rows_scaled;
+pub use scale::decode_rgb8_scaled;
+pub use scale::decode_rgba8_scaled;

@@ -6,18 +6,18 @@
 use alloc::vec::Vec;
 
 use crate::color::{OutputFormat, UpsampleFilter, convert_row};
-use crate::error::{DecodeLimits, JpegError, try_alloc_zeroed, try_alloc_zeroed_i16};
+use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed_i16};
 use crate::huffman::{BitReader, HuffmanTable, lookup_table};
-use crate::idct::{idct_8x8, idct_dc_only};
 use crate::info::{
     ColorSpace, Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader, infer_color_space,
 };
 use crate::markers::{DecoderState, NextSection, consume_soi, parse_until_scan};
 use crate::render::{
-    StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs, render_coeffs_general,
-    run_rolling_strips,
+    RowSink, StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs,
+    render_coeffs_general, run_rolling_strips,
 };
-use crate::scan::{RestartState, decode_block_sequential, decode_scan_into_coeffs};
+use crate::scale::{IdctScale, decode_and_idct_sequential};
+use crate::scan::{RestartState, decode_scan_into_coeffs};
 
 /// Decode options combining resource [`DecodeLimits`] and chroma [`UpsampleFilter`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,7 +64,7 @@ pub fn decode_info(bytes: &[u8], limits: DecodeLimits) -> Result<JpegInfo, JpegE
 
 /// Decodes a JPEG stream into opaque packed `RGBA8` (`width * height * 4` bytes, `A = 255`).
 pub fn decode_rgba8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedJpeg, JpegError> {
-    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgba8)
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgba8, true)
 }
 
 /// Decodes a JPEG stream into opaque packed `RGBA8` using explicit [`DecodeOptions`].
@@ -72,7 +72,15 @@ pub fn decode_rgba8_with_options(
     bytes: &[u8],
     options: DecodeOptions,
 ) -> Result<DecodedJpeg, JpegError> {
-    decode_alloc(bytes, options, OutputFormat::Rgba8)
+    decode_alloc(bytes, options, OutputFormat::Rgba8, true)
+}
+
+/// Decodes a JPEG stream into opaque packed `RGBA8` (`width * height * 4` bytes, `A = 255`)
+/// without pre-zeroing the output buffer or allocating `icc_profile`/`exif` metadata.
+/// Call [`decode_info`] first (or [`decode_rgba8`]) when metadata is needed.
+pub fn decode_rgba8_pixels(bytes: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, JpegError> {
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgba8, false)
+        .map(|decoded| decoded.pixels)
 }
 
 /// Decodes a JPEG stream directly into a caller-supplied `RGBA8` buffer (`width * height * 4`
@@ -98,7 +106,7 @@ pub fn decode_rgba8_into_with_options(
 
 /// Decodes a JPEG stream into packed `RGB8` (`width * height * 3` bytes).
 pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedJpeg, JpegError> {
-    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgb8)
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgb8, true)
 }
 
 /// Decodes a JPEG stream into packed `RGB8` using explicit [`DecodeOptions`].
@@ -106,7 +114,23 @@ pub fn decode_rgb8_with_options(
     bytes: &[u8],
     options: DecodeOptions,
 ) -> Result<DecodedJpeg, JpegError> {
-    decode_alloc(bytes, options, OutputFormat::Rgb8)
+    decode_alloc(bytes, options, OutputFormat::Rgb8, true)
+}
+
+/// Decodes a JPEG stream into sequential packed `RGB8` rows (`y = 0..height`), invoking `on_row`
+/// with `width * 3` bytes per scanline without allocating a full-frame pixel buffer.
+///
+/// Stops decoding immediately and returns the callback's error if `on_row` returns `Err`.
+/// Omits `icc_profile` and `exif` allocations; call [`decode_info`] first for metadata.
+pub fn decode_rgb8_rows<F>(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    on_row: F,
+) -> Result<JpegInfo, JpegError>
+where
+    F: FnMut(&[u8]) -> Result<(), JpegError>,
+{
+    decode_rows(bytes, DecodeOptions::new(limits), OutputFormat::Rgb8, on_row)
 }
 
 /// Decodes a JPEG stream directly into a caller-supplied `RGB8` buffer (`width * height * 3`
@@ -132,7 +156,7 @@ pub fn decode_rgb8_into_with_options(
 /// Decodes a JPEG stream into upsampled native samples (`Gray` 1 bpp, `Rgb` 3 bpp, `YCbCr` 3 bpp,
 /// `Cmyk` 4 bpp Adobe inverted, `Ycck` 4 bpp converted to Adobe inverted CMYK).
 pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedJpeg, JpegError> {
-    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Raw)
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Raw, true)
 }
 
 /// Decodes a JPEG stream into upsampled native/CMYK samples using explicit [`DecodeOptions`].
@@ -140,7 +164,7 @@ pub fn decode_raw_with_options(
     bytes: &[u8],
     options: DecodeOptions,
 ) -> Result<DecodedJpeg, JpegError> {
-    decode_alloc(bytes, options, OutputFormat::Raw)
+    decode_alloc(bytes, options, OutputFormat::Raw, true)
 }
 
 /// Decodes a JPEG stream directly into a caller-supplied native/CMYK buffer. Omits `icc_profile`
@@ -168,7 +192,8 @@ fn prepare_decode(
     limits: DecodeLimits,
     format: OutputFormat,
     collect_metadata: bool,
-) -> Result<(DecoderState, ColorSpace, ScanHeader, usize, usize), JpegError> {
+    requested_scale: IdctScale,
+) -> Result<(DecoderState, ColorSpace, ScanHeader, usize, usize, IdctScale), JpegError> {
     let mut pos = consume_soi(bytes)?;
     let mut state = DecoderState::new(limits, collect_metadata);
     let (first_scan, data_start) = match parse_until_scan(bytes, &mut pos, None, &mut state)? {
@@ -184,25 +209,29 @@ fn prepare_decode(
         return Err(JpegError::TooManyScans { max: 0 });
     }
     let frame = state.frame.ok_or(JpegError::MissingFrameHeader)?;
+    limits.check_dimensions(frame.width, frame.height)?;
+    let scale = frame.effective_scale(requested_scale);
+    let (out_w, out_h) = scale.dimensions(frame.width, frame.height);
     let color_space = infer_color_space(&frame, state.jfif.is_some(), state.adobe_transform);
-    let out_len =
-        limits.check_image_bytes(frame.width, frame.height, format.channels(color_space))?;
-    Ok((state, color_space, first_scan, data_start, out_len))
+    let out_len = limits.check_image_bytes(out_w, out_h, format.channels(color_space))?;
+    Ok((state, color_space, first_scan, data_start, out_len, scale))
 }
 
 enum PixelDst<'a> {
     Alloc { out_len: usize, max_bytes: usize, slot: &'a mut Vec<u8> },
     Borrowed(&'a mut [u8]),
+    Callback(&'a mut dyn FnMut(&[u8]) -> Result<(), JpegError>),
 }
 
 impl<'a> PixelDst<'a> {
-    fn into_slice(self) -> Result<&'a mut [u8], JpegError> {
+    fn into_sink(self) -> Result<RowSink<'a>, JpegError> {
         match self {
             Self::Alloc { out_len, max_bytes, slot } => {
-                *slot = try_alloc_zeroed(out_len, max_bytes)?;
-                Ok(slot.as_mut_slice())
+                *slot = try_alloc_vec(out_len, max_bytes)?;
+                Ok(RowSink::Append(slot))
             }
-            Self::Borrowed(dst) => Ok(dst),
+            Self::Borrowed(dst) => Ok(RowSink::Slice(dst)),
+            Self::Callback(cb) => Ok(RowSink::Callback(cb)),
         }
     }
 }
@@ -211,17 +240,73 @@ fn decode_alloc(
     bytes: &[u8],
     options: DecodeOptions,
     format: OutputFormat,
+    collect_metadata: bool,
 ) -> Result<DecodedJpeg, JpegError> {
-    let (mut state, color_space, first_scan, data_start, out_len) =
-        prepare_decode(bytes, options.limits, format, true)?;
+    decode_alloc_scaled(bytes, options, format, collect_metadata, IdctScale::Full)
+}
+
+pub(crate) fn decode_alloc_scaled(
+    bytes: &[u8],
+    options: DecodeOptions,
+    format: OutputFormat,
+    collect_metadata: bool,
+    requested_scale: IdctScale,
+) -> Result<DecodedJpeg, JpegError> {
+    let (mut state, color_space, first_scan, data_start, out_len, scale) =
+        prepare_decode(bytes, options.limits, format, collect_metadata, requested_scale)?;
     let mut pixels = Vec::new();
     let target =
         PixelDst::Alloc { out_len, max_bytes: options.limits.max_bytes, slot: &mut pixels };
-    decode_body(bytes, &mut state, first_scan, data_start, color_space, format, options, target)?;
+    decode_body(
+        bytes, &mut state, first_scan, data_start, color_space, format, options, scale, target,
+    )?;
+    debug_assert_eq!(pixels.len(), out_len);
     let mut info = state.build_info(bytes)?;
     // Keep the color space used to convert `pixels` if trailing APP0/APP14 appeared after SOS.
     info.color_space = color_space;
+    (info.width, info.height) = scale.dimensions(info.width, info.height);
     Ok(DecodedJpeg { info, pixels })
+}
+
+fn decode_rows<F>(
+    bytes: &[u8],
+    options: DecodeOptions,
+    format: OutputFormat,
+    on_row: F,
+) -> Result<JpegInfo, JpegError>
+where
+    F: FnMut(&[u8]) -> Result<(), JpegError>,
+{
+    decode_rows_scaled(bytes, options, format, IdctScale::Full, on_row)
+}
+
+pub(crate) fn decode_rows_scaled<F>(
+    bytes: &[u8],
+    options: DecodeOptions,
+    format: OutputFormat,
+    requested_scale: IdctScale,
+    mut on_row: F,
+) -> Result<JpegInfo, JpegError>
+where
+    F: FnMut(&[u8]) -> Result<(), JpegError>,
+{
+    let (mut state, color_space, first_scan, data_start, _, scale) =
+        prepare_decode(bytes, options.limits, format, false, requested_scale)?;
+    decode_body(
+        bytes,
+        &mut state,
+        first_scan,
+        data_start,
+        color_space,
+        format,
+        options,
+        scale,
+        PixelDst::Callback(&mut on_row),
+    )?;
+    let mut info = state.build_info(bytes)?;
+    info.color_space = color_space;
+    (info.width, info.height) = scale.dimensions(info.width, info.height);
+    Ok(info)
 }
 
 fn decode_into(
@@ -230,8 +315,8 @@ fn decode_into(
     format: OutputFormat,
     dst: &mut [u8],
 ) -> Result<JpegInfo, JpegError> {
-    let (mut state, color_space, first_scan, data_start, out_len) =
-        prepare_decode(bytes, options.limits, format, false)?;
+    let (mut state, color_space, first_scan, data_start, out_len, scale) =
+        prepare_decode(bytes, options.limits, format, false, IdctScale::Full)?;
     if dst.len() != out_len {
         return Err(JpegError::InvalidBufferLength { expected: out_len, actual: dst.len() });
     }
@@ -243,6 +328,7 @@ fn decode_into(
         color_space,
         format,
         options,
+        scale,
         PixelDst::Borrowed(dst),
     )?;
     // `collect_metadata` is `false` and `state.frame` is already validated, so `build_info`
@@ -252,6 +338,7 @@ fn decode_into(
     Ok(info)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_body(
     bytes: &[u8],
     state: &mut DecoderState,
@@ -260,6 +347,7 @@ fn decode_body(
     color_space: ColorSpace,
     format: OutputFormat,
     options: DecodeOptions,
+    scale: IdctScale,
     target: PixelDst<'_>,
 ) -> Result<(), JpegError> {
     let frame = state.frame.ok_or(JpegError::MissingFrameHeader)?;
@@ -275,28 +363,20 @@ fn decode_body(
     if single_scan_seq && (frame.num_components == 1 || (frame.max_h == 1 && frame.max_v == 1)) {
         let quants = collect_quants(&frame, &state.quant)?;
         check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
-        let dst = target.into_slice()?;
+        let dst = target.into_sink()?;
         let (next_marker, pos) = decode_sequential_1x1(
-            bytes,
-            data_start,
-            &frame,
-            &first_scan,
-            &quants,
-            &state.dc_huff,
-            &state.ac_huff,
-            state.restart_interval,
-            color_space,
-            format,
-            dst,
+            bytes, data_start, &frame, &first_scan, &quants, state, color_space, format, scale, dst,
         )?;
         return expect_eoi(bytes, pos, next_marker, state, options.limits.max_scans);
     }
 
+    let scaled_frame = frame.scaled(scale);
+    let bs = scale.block_size();
     if single_scan_seq && frame.has_uniform_divisors() {
         let quants = collect_quants(&frame, &state.quant)?;
-        check_strip_pool_bytes(&frame, options.upsample, options.limits)?;
+        check_strip_pool_bytes(&scaled_frame, bs, options.upsample, options.limits)?;
         check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
-        let dst = target.into_slice()?;
+        let dst = target.into_sink()?;
         let mut br = BitReader::new(bytes, data_start);
         let mut dc_preds = [0i32; MAX_COMPONENTS];
         let mut eob_run = 0u32;
@@ -304,26 +384,11 @@ fn decode_body(
         let total_mcus = frame.mcus_x * frame.mcus_y;
         let mut seen = 0usize;
         run_rolling_strips(
-            &frame,
-            color_space,
-            format,
-            options.upsample,
-            options.limits,
-            dst,
+            &scaled_frame, bs, color_space, format, options.upsample, options.limits, dst,
             |_my, strip| {
                 decode_mcu_row_into_strip(
-                    &mut br,
-                    &frame,
-                    &first_scan,
-                    &quants,
-                    &state.dc_huff,
-                    &state.ac_huff,
-                    &mut dc_preds,
-                    &mut eob_run,
-                    &mut restart,
-                    total_mcus,
-                    &mut seen,
-                    strip,
+                    &mut br, &frame, &first_scan, &quants, &state.dc_huff, &state.ac_huff,
+                    &mut dc_preds, &mut eob_run, &mut restart, total_mcus, &mut seen, scale, strip,
                 )
             },
         )?;
@@ -333,30 +398,19 @@ fn decode_body(
 
     let (coeffs, quants) =
         decode_buffered(bytes, state, first_scan, data_start, &frame, options.limits)?;
-    let dst = target.into_slice()?;
+    let dst = target.into_sink()?;
     if frame.has_uniform_divisors() {
         run_rolling_strips(
-            &frame,
-            color_space,
-            format,
-            options.upsample,
-            options.limits,
-            dst,
+            &scaled_frame, bs, color_space, format, options.upsample, options.limits, dst,
             |my, strip| {
-                idct_mcu_row_from_coeffs(&frame, &coeffs, &quants, my, strip);
+                idct_mcu_row_from_coeffs(&frame, &coeffs, &quants, my, scale, strip);
                 Ok(())
             },
         )
     } else {
+        debug_assert_eq!(scale, IdctScale::Full);
         render_coeffs_general(
-            &frame,
-            &coeffs,
-            &quants,
-            color_space,
-            format,
-            options.upsample,
-            options.limits,
-            dst,
+            &frame, &coeffs, &quants, color_space, format, options.upsample, options.limits, dst,
         )
     }
 }
@@ -416,86 +470,135 @@ fn collect_quants(
     Ok(out)
 }
 
-/// Zero-scratch fast path for single-scan interleaved `1×1` (4:4:4 / Gray / RGB / CMYK) baseline
-/// streams: each 8×8 MCU is decoded and inverse-transformed on the stack and written directly to
-/// `dst`.
+/// Fast path for single-scan interleaved `1×1` (4:4:4 / Gray / RGB / CMYK) baseline streams.
+///
+/// Writes 8×8 tiles directly into `RowSink::Slice` with zero scratch heap, appends `h == 1`
+/// `RowSink::Append` output straight into the destination `Vec`, and otherwise streams through
+/// `min(height, 8)` unzeroed per-row `Vec<u8>` buffers (appended on band 0, overwritten in place
+/// on later bands) so neither output nor band storage is pre-zeroed.
+#[allow(clippy::too_many_arguments)]
 fn decode_sequential_1x1(
     bytes: &[u8],
     data_start: usize,
     frame: &FrameHeader,
     scan: &ScanHeader,
     quants: &[[u16; 64]; MAX_COMPONENTS],
-    dc_huff: &[Vec<HuffmanTable>; 4],
-    ac_huff: &[Vec<HuffmanTable>; 4],
-    restart_interval: u16,
+    state: &DecoderState,
     color_space: ColorSpace,
     format: OutputFormat,
-    dst: &mut [u8],
+    scale: IdctScale,
+    mut dst: RowSink<'_>,
 ) -> Result<(Option<u8>, usize), JpegError> {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
+    let bs = scale.block_size();
+    let (sw, sh) = scale.dimensions(frame.width, frame.height);
+    let (w, h) = (sw as usize, sh as usize);
     let bpp = format.channels(color_space);
     let row_stride = w * bpp;
-    let blocks_x = w.div_ceil(8);
-    let blocks_y = h.div_ceil(8);
+    let blocks_x = (frame.width as usize).div_ceil(8);
+    let blocks_y = (frame.height as usize).div_ceil(8);
     let total_mcus = blocks_x * blocks_y;
+    let max_bytes = state.limits.max_bytes;
+    let band_rows = match &dst {
+        RowSink::Slice(_) => 0,
+        RowSink::Append(_) if h == 1 => 0,
+        RowSink::Append(_) | RowSink::Callback(_) => {
+            let n = h.min(bs);
+            let band_bytes = row_stride
+                .checked_mul(n)
+                .ok_or(JpegError::MemoryLimitExceeded { needed: None, max: max_bytes })?;
+            state.limits.check_bytes(band_bytes as u64)?;
+            n
+        }
+    };
+    let mut band = [const { Vec::new() }; 8];
+    for row in &mut band[..band_rows] {
+        *row = try_alloc_vec(row_stride, max_bytes)?;
+    }
 
     let mut br = BitReader::new(bytes, data_start);
     let mut dc_preds = [0i32; MAX_COMPONENTS];
     let mut eob_run = 0u32;
-    let mut restart = RestartState::new(restart_interval);
+    let mut restart = RestartState::new(state.restart_interval);
     let mut coeff = [0i16; 64];
     let mut tiles = [[0u8; 64]; MAX_COMPONENTS];
+    let mut px_buf = [0u8; 8 * 4];
     let mut seen = 0usize;
 
     for my in 0..blocks_y {
-        let y0 = my * 8;
-        let rows = (h - y0).min(8);
+        let y0 = my * bs;
+        let rows = (h - y0).min(bs);
+        let first_band = my == 0;
         for mx in 0..blocks_x {
-            let x0 = mx * 8;
-            let cols = (w - x0).min(8);
+            let x0 = mx * bs;
+            let cols = (w - x0).min(bs);
             for si in 0..scan.num_components {
                 let sc = scan.components[si];
-                let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-                let ac = lookup_table(ac_huff, sc.ac_table, true)?;
-                let dc_only = decode_block_sequential(
-                    &mut br,
-                    dc,
-                    ac,
-                    &mut dc_preds[sc.comp_idx],
-                    &mut coeff,
+                let dc = lookup_table(&state.dc_huff, sc.dc_table, false)?;
+                let ac = lookup_table(&state.ac_huff, sc.ac_table, true)?;
+                decode_and_idct_sequential(
+                    &mut br, dc, ac, &mut dc_preds[sc.comp_idx], &mut coeff,
+                    &quants[sc.comp_idx], &mut tiles[sc.comp_idx], 8, scale,
                 )?;
-                let q = &quants[sc.comp_idx];
-                if dc_only {
-                    idct_dc_only(coeff[0], q[0], &mut tiles[sc.comp_idx], 8);
-                } else {
-                    idct_8x8(&coeff, q, &mut tiles[sc.comp_idx], 8);
-                }
             }
-            for r in 0..rows {
-                let off = r * 8;
-                let planes: [&[u8]; 4] = [
-                    &tiles[0][off..off + cols],
-                    &tiles[1][off..off + cols],
-                    &tiles[2][off..off + cols],
-                    &tiles[3][off..off + cols],
-                ];
-                let dst_off = (y0 + r) * row_stride + x0 * bpp;
-                convert_row(
-                    color_space,
-                    format,
-                    &planes,
-                    cols,
-                    &mut dst[dst_off..dst_off + cols * bpp],
-                );
+            let nbytes = cols * bpp;
+            match &mut dst {
+                RowSink::Slice(slice) => {
+                    for r in 0..rows {
+                        let planes = tile_row_planes(&tiles, r * 8, cols);
+                        let dst_off = (y0 + r) * row_stride + x0 * bpp;
+                        let dst_slice = &mut slice[dst_off..dst_off + nbytes];
+                        convert_row(color_space, format, &planes, cols, dst_slice);
+                    }
+                }
+                RowSink::Append(out) if band_rows == 0 => {
+                    let planes = tile_row_planes(&tiles, 0, cols);
+                    convert_row(color_space, format, &planes, cols, &mut px_buf[..nbytes]);
+                    out.extend_from_slice(&px_buf[..nbytes]);
+                }
+                RowSink::Append(_) | RowSink::Callback(_) if first_band => {
+                    for (r, row) in band[..rows].iter_mut().enumerate() {
+                        let planes = tile_row_planes(&tiles, r * 8, cols);
+                        convert_row(color_space, format, &planes, cols, &mut px_buf[..nbytes]);
+                        row.extend_from_slice(&px_buf[..nbytes]);
+                    }
+                }
+                RowSink::Append(_) | RowSink::Callback(_) => {
+                    let dst_off = x0 * bpp;
+                    for (r, row) in band[..rows].iter_mut().enumerate() {
+                        let planes = tile_row_planes(&tiles, r * 8, cols);
+                        let dst_slice = &mut row[dst_off..dst_off + nbytes];
+                        convert_row(color_space, format, &planes, cols, dst_slice);
+                    }
+                }
             }
             seen += 1;
             restart.step_if_due(&mut br, &mut dc_preds, &mut eob_run, seen < total_mcus)?;
+        }
+        match &mut dst {
+            RowSink::Slice(_) => {}
+            RowSink::Append(out) if band_rows == 0 => debug_assert_eq!(out.len(), row_stride),
+            RowSink::Append(out) => {
+                debug_assert_eq!(out.len(), y0 * row_stride);
+                for row in &band[..rows] {
+                    out.extend_from_slice(row);
+                }
+            }
+            RowSink::Callback(cb) => {
+                for row in &band[..rows] {
+                    cb(row)?;
+                }
+            }
         }
     }
     Ok(br.finish_scan())
 }
 
+#[inline]
+fn tile_row_planes(t: &[[u8; 64]; MAX_COMPONENTS], o: usize, n: usize) -> [&[u8]; 4] {
+    [&t[0][o..o + n], &t[1][o..o + n], &t[2][o..o + n], &t[3][o..o + n]]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_mcu_row_into_strip(
     br: &mut BitReader<'_>,
     frame: &FrameHeader,
@@ -508,8 +611,10 @@ fn decode_mcu_row_into_strip(
     restart: &mut RestartState,
     total_mcus: usize,
     seen: &mut usize,
+    scale: IdctScale,
     strip: &mut StripBuffers,
 ) -> Result<(), JpegError> {
+    let bs = scale.block_size();
     let mut coeff = [0i16; 64];
     for mx in 0..frame.mcus_x {
         for si in 0..scan.num_components {
@@ -523,21 +628,13 @@ fn decode_mcu_row_into_strip(
             let q = &quants[sc.comp_idx];
             for vy in 0..v {
                 for hx in 0..h {
-                    let dc_only = decode_block_sequential(
-                        br,
-                        dc,
-                        ac,
-                        &mut dc_preds[sc.comp_idx],
-                        &mut coeff,
-                    )?;
-                    let x = (mx * h + hx) * 8;
-                    let y = vy * 8;
+                    let x = (mx * h + hx) * bs;
+                    let y = vy * bs;
                     let dst_slice = &mut strip.planes[sc.comp_idx][y * stride + x..];
-                    if dc_only {
-                        idct_dc_only(coeff[0], q[0], dst_slice, stride);
-                    } else {
-                        idct_8x8(&coeff, q, dst_slice, stride);
-                    }
+                    decode_and_idct_sequential(
+                        br, dc, ac, &mut dc_preds[sc.comp_idx], &mut coeff, q, dst_slice, stride,
+                        scale,
+                    )?;
                 }
             }
         }
@@ -669,3 +766,7 @@ fn validate_and_snapshot_scan(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "decode_fast_tests.rs"]
+mod fast_tests;

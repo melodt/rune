@@ -187,7 +187,6 @@ fn markdown_slots_dispatches_pluggable_slots_and_interactive_tasks() {
 
 #[test]
 fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
-    use std::cell::Cell;
     use std::collections::HashSet;
 
     fn collect_keys(v: &rune::rune_json::Value, seen: &mut HashSet<String>) {
@@ -249,55 +248,287 @@ fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
     let unkeyed = MarkdownSlots::new("").build(&MarkdownDocument::new(vec![sep()]));
     assert_eq!(unkeyed.key_ref(), None);
 
-    // Recursion stops at `MAX_MARKDOWN_DEPTH` (depths `0..128` render; depth `>= 128` is empty).
-    fn wrap_quotes(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
-        for _ in 0..depth {
-            inner = MarkdownBlock::BlockQuote { blocks: vec![inner], source: 0..0 };
+    // Recursion stops at `MAX_MARKDOWN_DEPTH` (depths `0..128` render; depth `>= 128` is empty),
+    // and arbitrarily deep ASTs build and drop in `O(1)` call stack (verified on a 512 KiB stack).
+    fn check_deep_nesting_and_drop() {
+        use std::cell::Cell;
+
+        fn wrap_quotes(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+            for _ in 0..depth {
+                inner = MarkdownBlock::BlockQuote { blocks: vec![inner], source: 0..0 };
+            }
+            inner
         }
-        inner
+
+        fn wrap_lists(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+            for _ in 0..depth {
+                inner = MarkdownBlock::List {
+                    ordered_start: None,
+                    items: vec![MarkdownListItem { task: None, blocks: vec![inner], source: 0..0 }],
+                    source: 0..0,
+                };
+            }
+            inner
+        }
+
+        let leaf = MarkdownBlock::CodeBlock { language: None, code: "ok".into(), source: 0..2 };
+        let hits = Rc::new(Cell::new(0usize));
+        let hits_c = hits.clone();
+        let slots = MarkdownSlots::new("doc").code_slot(move |_| {
+            hits_c.set(hits_c.get() + 1);
+            row()
+        });
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH - 1,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 1);
+
+        hits.set(0);
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH + 16,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_lists(
+            slots::MAX_MARKDOWN_DEPTH,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        // 512-deep nested lists and blockquotes must build and drop cleanly without overflowing.
+        let deep_lists = MarkdownDocument::new(vec![wrap_lists(512, leaf.clone())]);
+        let _ = slots.build(&deep_lists);
+        drop(deep_lists);
+        let deep_quotes = MarkdownDocument::new(vec![wrap_quotes(512, leaf)]);
+        let _ = slots.build(&deep_quotes);
+        drop(deep_quotes);
+        assert_eq!(hits.get(), 0);
     }
 
-    fn wrap_lists(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
-        for _ in 0..depth {
-            inner = MarkdownBlock::List {
-                ordered_start: None,
-                items: vec![MarkdownListItem { task: None, blocks: vec![inner], source: 0..0 }],
-                source: 0..0,
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("markdown-slots-depth".into())
+        .stack_size(512 * 1024)
+        .spawn(check_deep_nesting_and_drop)
+        .expect("spawn markdown depth test thread")
+        .join()
+        .expect("markdown depth test panicked");
+    #[cfg(target_arch = "wasm32")]
+    check_deep_nesting_and_drop();
+}
+
+#[test]
+fn markdown_task_box_slot_chains_caller_press_and_key() {
+    struct App {
+        task_state: MarkdownTaskState,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let doc = MarkdownDocument::new(vec![MarkdownBlock::List {
+            ordered_start: None,
+            items: vec![MarkdownListItem {
+                task: Some((s.task_state, 114)),
+                blocks: vec![MarkdownBlock::Paragraph {
+                    inlines: vec![MarkdownInline::Text { text: "Ship".into(), source: 118..122 }],
+                    source: 118..122,
+                }],
+                source: 112..122,
+            }],
+            source: 112..122,
+        }]);
+        MarkdownSlots::new("doc")
+            .task_box_slot(|state, _| {
+                row()
+                    .size(24.0, 24.0)
+                    .on_press(|a: &mut App| a.log.push("caller-press"))
+                    .on_key(|a: &mut App, ev, _| {
+                        if matches!(&ev.key, Key::Text(t) if t == " ") {
+                            a.log.push("caller-key");
+                        }
+                        false
+                    })
+                    .child(text(state.marker()))
+            })
+            .on_task_toggle(|a: &mut App, _, next, _| {
+                a.task_state = next;
+                a.log.push("builder-toggle");
+            })
+            .build(&doc)
+    }
+
+    let mut rt = Runtime::new(
+        App { task_state: MarkdownTaskState::Open, log: Vec::new() },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let r = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("doc-task-114"))
+        .expect("task box")
+        .rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Done);
+    assert_eq!(rt.state.log, ["caller-press", "builder-toggle"]);
+
+    rt.state.log.clear();
+    rt.update(|_, tx| tx.focus("doc-task-114", true));
+    rt.frame(0.016);
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
+    assert_eq!(rt.state.log, ["caller-key", "builder-toggle"]);
+
+    // `logo` and `shift` modifiers suppress task keyboard activation for both Enter and Space.
+    rt.state.log.clear();
+    for mods in [
+        Mods { logo: true, ..Mods::default() },
+        Mods { shift: true, ..Mods::default() },
+    ] {
+        for key in [Key::Enter, Key::Text(" ".into())] {
+            rt.key(KeyEvent { key, mods });
+            rt.frame(0.016);
+        }
+    }
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
+    assert!(!rt.state.log.contains(&"builder-toggle"));
+}
+
+#[test]
+fn markdown_inline_plain_text_and_drop_are_iterative() {
+    // Branching order preservation across every `MarkdownInline` variant and empty containers.
+    let mixed = vec![
+        MarkdownInline::Text { text: "a".into(), source: 0..1 },
+        MarkdownInline::Emphasis(vec![]),
+        MarkdownInline::Emphasis(vec![
+            MarkdownInline::Code { text: "b".into(), source: 1..2 },
+            MarkdownInline::Strong(vec![
+                MarkdownInline::Strikethrough(vec![MarkdownInline::Link {
+                    url: "https://example.com".into(),
+                    title: Some("t".into()),
+                    children: vec![
+                        MarkdownInline::Text { text: "c".into(), source: 2..3 },
+                        MarkdownInline::SoftBreak,
+                        MarkdownInline::Image {
+                            url: "https://example.com/i.png".into(),
+                            alt: "alt".into(),
+                            title: None,
+                            source: 3..4,
+                        },
+                    ],
+                    source: 2..4,
+                }]),
+                MarkdownInline::HardBreak,
+                MarkdownInline::InlineMath { tex: "x+1".into(), source: 4..7 },
+            ]),
+            MarkdownInline::Text { text: "d".into(), source: 7..8 },
+        ]),
+        MarkdownInline::Text { text: "e".into(), source: 8..9 },
+    ];
+    assert_eq!(MarkdownInline::plain_text(&mixed), "abc alt\nx+1de");
+    assert_eq!(MarkdownInline::plain_text(&[]), "");
+
+    fn wrap_inlines(depth: usize, mut inner: MarkdownInline) -> MarkdownInline {
+        for i in 0..depth {
+            inner = match i % 4 {
+                0 => MarkdownInline::Emphasis(vec![inner]),
+                1 => MarkdownInline::Strong(vec![inner]),
+                2 => MarkdownInline::Strikethrough(vec![inner]),
+                _ => MarkdownInline::Link {
+                    url: String::new(),
+                    title: None,
+                    children: vec![inner],
+                    source: 0..0,
+                },
             };
         }
         inner
     }
 
-    let leaf = MarkdownBlock::CodeBlock { language: None, code: "ok".into(), source: 0..2 };
-    let hits = Rc::new(Cell::new(0usize));
-    let hits_c = hits.clone();
-    let slots = MarkdownSlots::new("doc").code_slot(move |_| {
-        hits_c.set(hits_c.get() + 1);
-        row()
-    });
+    fn check_deep_inlines() {
+        const DEPTH: usize = 25_000;
 
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
-        slots::MAX_MARKDOWN_DEPTH - 1,
-        leaf.clone(),
-    )]));
-    assert_eq!(hits.get(), 1);
+        // Standalone deep inline: both `plain_text` and `Drop` must run in O(1) call stack.
+        let deep = wrap_inlines(DEPTH, MarkdownInline::Text { text: "leaf".into(), source: 0..4 });
+        assert_eq!(MarkdownInline::plain_text(std::slice::from_ref(&deep)), "leaf");
+        drop(deep);
 
-    hits.set(0);
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
-        slots::MAX_MARKDOWN_DEPTH,
-        leaf.clone(),
-    )]));
-    assert_eq!(hits.get(), 0);
+        // Deep branching with leading and trailing siblings exercises the explicit slice stack in
+        // `plain_text` and mixed leaf/container draining in `Drop`.
+        const BRANCH_DEPTH: usize = 4_000;
+        let mut branched = MarkdownInline::Text { text: "mid".into(), source: 0..3 };
+        for _ in 0..BRANCH_DEPTH {
+            branched = MarkdownInline::Emphasis(vec![
+                MarkdownInline::Text { text: "[".into(), source: 0..1 },
+                branched,
+                MarkdownInline::Text { text: "]".into(), source: 0..1 },
+            ]);
+        }
+        let expected = format!("{}mid{}", "[".repeat(BRANCH_DEPTH), "]".repeat(BRANCH_DEPTH));
+        assert_eq!(MarkdownInline::plain_text(std::slice::from_ref(&branched)), expected);
+        drop(branched);
 
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
-        slots::MAX_MARKDOWN_DEPTH + 16,
-        leaf.clone(),
-    )]));
-    assert_eq!(hits.get(), 0);
+        // Standalone drop without calling `plain_text`.
+        let drop_only =
+            wrap_inlines(DEPTH, MarkdownInline::Code { text: "code".into(), source: 0..4 });
+        drop(drop_only);
 
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_lists(
-        slots::MAX_MARKDOWN_DEPTH,
-        leaf,
-    )]));
-    assert_eq!(hits.get(), 0);
+        // Deeply nested inlines inside `Heading`, `Paragraph`, `Table` (head & body), and task
+        // `ListItem` must build via `MarkdownSlots::build` and drop via `MarkdownDocument::drop`
+        // without overflowing.
+        let make = |label: &str| {
+            vec![wrap_inlines(
+                DEPTH,
+                MarkdownInline::Text { text: label.into(), source: 0..label.len() },
+            )]
+        };
+        let doc = MarkdownDocument::new(vec![
+            MarkdownBlock::Heading { level: 1, inlines: make("h"), id: None, source: 0..1 },
+            MarkdownBlock::Paragraph { inlines: make("p"), source: 0..1 },
+            MarkdownBlock::Table {
+                alignments: vec![MarkdownAlignment::None],
+                head: vec![make("th")],
+                rows: vec![vec![make("td")]],
+                source: 0..2,
+            },
+            MarkdownBlock::List {
+                ordered_start: None,
+                items: vec![MarkdownListItem {
+                    task: Some((MarkdownTaskState::Open, 0)),
+                    blocks: vec![MarkdownBlock::Paragraph { inlines: make("task"), source: 0..4 }],
+                    source: 0..4,
+                }],
+                source: 0..4,
+            },
+        ]);
+        let _ = MarkdownSlots::new("doc").build(&doc);
+        drop(doc);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("markdown-inline-depth".into())
+        .stack_size(512 * 1024)
+        .spawn(check_deep_inlines)
+        .expect("spawn markdown inline depth test thread")
+        .join()
+        .expect("markdown inline depth test panicked");
+    #[cfg(target_arch = "wasm32")]
+    check_deep_inlines();
 }

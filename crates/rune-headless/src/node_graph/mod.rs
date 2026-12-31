@@ -1,4 +1,4 @@
-//! Design-system-agnostic headless node graph engine ([`NodeGraph`], [`NodeGraphState`],
+//! Design-system-agnostic headless node graph engine ([`NodeGraph`], [`ErasedNodeGraph`], [`NodeGraphState`],
 //! [`NodeGraphLook`]) built on [`ZoomPan`](crate::ZoomPan) in unbounded mode,
 //! [`LiveShape`](rune::LiveShape) vector layers, typed input/output ports, cubic Bézier / straight
 //! / orthogonal edge routing, multi-selection, marquee box selection, auto-sized groups, cycle
@@ -12,13 +12,16 @@ mod edges;
 mod geometry;
 mod groups;
 mod interaction;
+mod labels;
 mod layers;
 mod look;
 mod machine;
 mod markers;
 mod navigation;
+mod node_drag;
 mod ports;
 mod routing;
+mod scratch;
 mod state;
 mod types;
 mod validation;
@@ -42,6 +45,8 @@ pub use geometry::rects_intersect;
 pub use geometry::snap_point;
 pub use geometry::snap_point_xy;
 pub use geometry::step_edge_points;
+pub use labels::NodeGraphLabel;
+pub use labels::NodeGraphLabelsFn;
 pub use look::DEFAULT_EDGE_WIDTH;
 pub use look::DEFAULT_PORT_HIT_SIZE;
 pub use look::EdgeStroke;
@@ -90,6 +95,7 @@ pub use types::GraphPortId;
 pub use types::GridStyle;
 pub use types::GroupLayout;
 pub use types::GroupPadding;
+pub use types::MarqueeAction;
 pub use types::NodeGraphChange;
 pub use types::NodeMove;
 pub use types::NodeRenderCtx;
@@ -105,18 +111,38 @@ pub use validation::has_cycle;
 pub use validation::validate_connection;
 pub use validation::validate_connection_with_self_loops;
 pub use validation::would_create_cycle;
+pub use view::ErasedNodeGraph;
 pub use view::HeadlessNodeGraph;
 pub use view::NodeGraph;
+pub use view::NodeGraphChangeHandler;
+pub use view::NodeGraphConnectionValidator;
+pub use view::NodeGraphEdgeLabelPressHandler;
+pub use view::NodeGraphNodeActivateHandler;
+pub use view::NodeGraphReparentValidator;
 
+#[cfg(test)]
+mod box_zoom_tests;
+#[cfg(test)]
+mod erased_tests;
 #[cfg(test)]
 mod features_tests;
 #[cfg(test)]
 mod keyboard_tests;
 #[cfg(test)]
+mod labels_tests;
+#[cfg(test)]
 mod look_tests;
 #[cfg(test)]
 mod multigraph_tests;
 #[cfg(test)]
+mod node_drag_tests;
+#[cfg(test)]
+mod ports_tests;
+#[cfg(test)]
+mod rtl_tests;
+#[cfg(test)]
 mod style_tests;
+#[cfg(test)]
+mod sync_fast_tests;
 #[cfg(test)]
 mod tests;

@@ -227,6 +227,7 @@ impl WindowBackend for WebWindow {
 
     fn focus_window(&self) {
         if let Some(i) = self.inner() {
+            i.window.focus().ok();
             i.raw.focus().ok();
         }
     }
@@ -305,6 +306,32 @@ impl WebWindow {
             let canvas = &mut *i.canvas.borrow_mut();
             canvas.prevent_default.set(prevent_default);
             canvas.listeners.sync_prevent_default(&canvas.raw, prevent_default);
+        }
+    }
+
+    pub(crate) fn web_reset_cached_size(&self) {
+        if let Some(i) = self.inner() {
+            let observer = {
+                let canvas = i.canvas.borrow();
+                canvas.old_size.set(PhysicalSize::new(0, 0));
+                canvas.current_size.set(PhysicalSize::new(0, 0));
+                canvas.resize_scale.clone()
+            };
+            if let Some(obs) = observer {
+                obs.reobserve();
+            }
+        }
+    }
+
+    pub(crate) fn web_set_owned_focus_target(
+        &self,
+        predicate: Option<Box<dyn Fn(&web_sys::EventTarget) -> bool>>,
+    ) {
+        if let Some(i) = self.inner()
+            && let Ok(canvas) = i.canvas.try_borrow()
+            && let Ok(mut slot) = canvas.owned_focus_target.try_borrow_mut()
+        {
+            *slot = predicate.map(Rc::from);
         }
     }
 }

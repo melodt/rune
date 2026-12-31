@@ -86,7 +86,8 @@ impl NSSpellChecker {
     /// its keys and values must match `NSTextCheckingOptionKey` expectations.
     /// If `completion_handler` is `Some`, AppKit copies and invokes it
     /// asynchronously on an XPC reply queue; captured state must be `'static`
-    /// and thread-safe.
+    /// and thread-safe, `results` and `orthography` may be null, and the
+    /// handler must not unwind across Objective-C/XPC.
     #[cfg(feature = "foundation")]
     #[inline]
     pub unsafe fn request_checking_of_string(
@@ -136,6 +137,16 @@ impl NSSpellChecker {
         let cls = class!(NSSpellChecker);
         // SAFETY: Standard `NSSpellChecker` class getter.
         let ok: BOOL = unsafe { msg_send![cls, isAutomaticTextReplacementEnabled] };
+        from_objc_bool(ok)
+    }
+
+    /// Returns `true` if automatic double-space period substitution is enabled system-wide
+    /// (`NSAutomaticPeriodSubstitutionEnabled`).
+    #[inline]
+    pub fn is_automatic_period_substitution_enabled() -> bool {
+        let cls = class!(NSSpellChecker);
+        // SAFETY: Standard `NSSpellChecker` class getter (macOS 10.12+).
+        let ok: BOOL = unsafe { msg_send![cls, isAutomaticPeriodSubstitutionEnabled] };
         from_objc_bool(ok)
     }
 

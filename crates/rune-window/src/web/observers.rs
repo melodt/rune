@@ -64,9 +64,25 @@ pub(crate) struct IntersectionObserverHandle {
     _closure: Closure<dyn FnMut(Array)>,
 }
 
+fn construct_in_window<T: JsCast>(window: &Window, name: &str, callback: &Function) -> Option<T> {
+    let ctor = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str(name)).ok()?;
+    if !ctor.is_function() {
+        return None;
+    }
+    let args = Array::of1(callback.as_ref());
+    js_sys::Reflect::construct(ctor.unchecked_ref::<Function>(), &args)
+        .ok()
+        .map(JsCast::unchecked_into)
+}
+
 impl IntersectionObserverHandle {
-    /// Observes `element` and delivers the latest `isIntersecting` boolean on each batch.
-    pub(crate) fn new(element: &Element, mut on_change: impl FnMut(bool) + 'static) -> Option<Self> {
+    /// Observes `element` using `window`'s own `IntersectionObserver` constructor when available
+    /// and delivers the latest `isIntersecting` boolean on each batch.
+    pub(crate) fn new(
+        window: &Window,
+        element: &Element,
+        mut on_change: impl FnMut(bool) + 'static,
+    ) -> Option<Self> {
         let closure = Closure::new(move |entries: Array| {
             let Some(last) = entries.length().checked_sub(1) else {
                 return;
@@ -74,7 +90,9 @@ impl IntersectionObserverHandle {
             let entry: IntersectionObserverEntry = entries.get(last).unchecked_into();
             on_change(entry.is_intersecting());
         });
-        let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref()).ok()?;
+        let cb: &Function = closure.as_ref().unchecked_ref();
+        let observer = construct_in_window::<IntersectionObserver>(window, "IntersectionObserver", cb)
+            .or_else(|| IntersectionObserver::new(cb).ok())?;
         observer.observe(element);
         let detach_observer = observer.clone();
         let _detach = DetachGuard::new(move || detach_observer.disconnect());
@@ -105,7 +123,6 @@ pub(crate) struct ResizeScaleObserver(Rc<ResizeScaleInner>);
 
 struct ResizeScaleInner {
     window: Window,
-    document: Document,
     canvas: HtmlCanvasElement,
     style: CanvasStyle,
     mql: RefCell<Option<MediaQueryListHandle>>,
@@ -121,7 +138,7 @@ impl ResizeScaleObserver {
     /// Creates and attaches the canvas `ResizeObserver` and recursive `devicePixelRatio` watcher.
     pub(crate) fn new(
         window: Window,
-        document: Document,
+        _document: Document,
         canvas: HtmlCanvasElement,
         style: CanvasStyle,
         scale_handler: impl Fn(PhysicalSize<u32>, f64) + 'static,
@@ -149,19 +166,20 @@ impl ResizeScaleObserver {
                     }
                 }
             });
-            let (observer, _observer_detach) =
-                match ResizeObserver::new(observer_closure.as_ref().unchecked_ref()) {
-                    Ok(obs) => {
-                        observe_canvas(&obs, &canvas);
-                        let detach_obs = obs.clone();
-                        let guard = DetachGuard::new(move || detach_obs.disconnect());
-                        (Some(obs), Some(guard))
-                    }
-                    Err(_) => (None, None),
-                };
+            let cb: &Function = observer_closure.as_ref().unchecked_ref();
+            let created = construct_in_window::<ResizeObserver>(&window, "ResizeObserver", cb)
+                .or_else(|| ResizeObserver::new(cb).ok());
+            let (observer, _observer_detach) = match created {
+                Some(obs) => {
+                    observe_canvas(&obs, &canvas);
+                    let detach_obs = obs.clone();
+                    let guard = DetachGuard::new(move || detach_obs.disconnect());
+                    (Some(obs), Some(guard))
+                }
+                None => (None, None),
+            };
             ResizeScaleInner {
                 window,
-                document,
                 canvas,
                 style,
                 mql: RefCell::new(mql),
@@ -180,6 +198,15 @@ impl ResizeScaleObserver {
     /// Must be invoked with no `CanvasState` `RefCell` borrow held.
     pub(crate) fn notify_resize(&self) {
         self.0.notify();
+    }
+
+    /// Re-registers the canvas with `ResizeObserver` so the browser reports its current box on
+    /// the next rendering frame even when it matches the previously reported size.
+    pub(crate) fn reobserve(&self) {
+        if let Some(observer) = &self.0.observer {
+            observer.unobserve(&self.0.canvas);
+            observe_canvas(observer, &self.0.canvas);
+        }
     }
 }
 
@@ -200,7 +227,7 @@ impl ResizeScaleInner {
     }
 
     fn notify(&self) {
-        if !self.document.contains(Some(&self.canvas)) || self.style.get("display") == "none" {
+        if !self.canvas.is_connected() || self.style.get("display") == "none" {
             let size = PhysicalSize::new(0, 0);
             if self.notify_scale.replace(false) {
                 (self.scale_handler)(size, super::scale_factor(&self.window));

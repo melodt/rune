@@ -19,6 +19,10 @@ pub enum KeyboardDismissMode {
     /// Dragging a finger downward across the top edge of the software keyboard pulls the keyboard
     /// down interactively with the finger; releasing past the midpoint (or with downward fling
     /// velocity) dismisses it, while releasing above restores it smoothly.
+    ///
+    /// On hosts that cannot move the system keyboard interactively (such as Android below API 30
+    /// and mobile web), this falls back to [`Self::OnDrag`] instead of moving `keyboard_inset`
+    /// behind a stationary keyboard.
     Interactive,
 }
 
@@ -43,5 +47,11 @@ impl El {
                 e.cold_mut().scroll_edges.keyboard_dismiss = mode;
             }
         };
+    }
+
+    /// The soft-keyboard dismissal policy set by [`El::keyboard_dismiss_mode`].
+    #[inline]
+    pub fn keyboard_dismiss_mode_value(&self) -> KeyboardDismissMode {
+        self.cold.scroll_edges.keyboard_dismiss
     }
 }

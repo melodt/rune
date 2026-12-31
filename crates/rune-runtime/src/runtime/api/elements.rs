@@ -10,6 +10,26 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
 
+    /// Reachable inline text links from the last presented frame whose `id` starts with `prefix`,
+    /// in layout order, with one clipped `[x, y, w, h]` box per line that a primary press can
+    /// reach.
+    ///
+    /// Lines clipped away, covered by an element that takes the press, or blocked by an active
+    /// modal or [`El::inert`](crate::El::inert) subtree are left out; links with no reachable line
+    /// left are omitted. Nothing is computed until called. From handlers and `poll`, use
+    /// [`Tx::find_links`](crate::Tx::find_links).
+    #[inline(always)]
+    pub fn links(&self, prefix: &str) -> Vec<ShownLink> { self.core().links(prefix) }
+
+    /// Visits every presented element in the last frame without allocating strings or vectors.
+    ///
+    /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn)).
+    /// Each [`LayoutNode`] carries stable internal `u64` node IDs, geometry, visual styling,
+    /// per-container and cumulative scroll offsets, interaction/privacy flags, and static-only
+    /// labels (`role` and `trace_name`) — never dynamic text, labels, keys, or input content.
+    #[inline(always)]
+    pub fn visit_layout(&self, f: impl FnMut(&LayoutNode)) { self.core().visit_layout(f); }
+
     /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
     /// rectangles redrawn by the last presented window frame (in logical window points).
     ///
@@ -74,7 +94,7 @@ impl<S: 'static> Runtime<S> {
     /// rt.click("save");
     /// assert_eq!(rt.state, 1);
     /// ```
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click(&mut self, key: &str) {
         if let Err(err) = self.try_click(key) {
             panic!("{err}");
@@ -154,7 +174,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_click_by_role`] and panics with its error message if the target cannot be
     /// clicked.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click_by_role(&mut self, role: &str, name: &str) {
         if let Err(err) = self.try_click_by_role(role, name) {
             panic!("{err}");
@@ -163,7 +183,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_click_by_role_in`] and panics with its error message if the target cannot
     /// be clicked.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click_by_role_in(&mut self, within: &str, role: &str, name: &str) {
         if let Err(err) = self.try_click_by_role_in(within, role, name) {
             panic!("{err}");
@@ -201,7 +221,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_focus_by_role`] and panics with its error message if the target cannot be
     /// focused.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn focus_by_role(&mut self, role: &str, name: &str) {
         if let Err(err) = self.try_focus_by_role(role, name) {
             panic!("{err}");
@@ -210,7 +230,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_focus_by_role_in`] and panics with its error message if the target cannot
     /// be focused.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn focus_by_role_in(&mut self, within: &str, role: &str, name: &str) {
         if let Err(err) = self.try_focus_by_role_in(within, role, name) {
             panic!("{err}");
@@ -366,6 +386,33 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_line(&self, key: &str, byte: usize) -> Option<crate::TextLine> { self.core().text_line(key, byte) }
 
+    /// Wrap-aware caret box and visual-row byte bounds for model byte `byte` with `affinity` in
+    /// the text field named `key` (focused or not), in unclipped window points after scrolling,
+    /// from the last layout. Accounts for concealed ranges, replacement pills, and IME preedit.
+    /// Returns `None` when `key` is missing, exiting, unmounted, not a text field, secure, uses
+    /// `El::text_geometry`, or has not been laid out yet. Inside handlers, call
+    /// [`Tx::text_caret_geometry`](crate::Tx::text_caret_geometry).
+    #[inline(always)]
+    pub fn text_caret_geometry(
+        &self,
+        key: &str,
+        byte: usize,
+        affinity: crate::text::Affinity,
+    ) -> Option<crate::TextCaretGeometry> {
+        self.core().text_caret_geometry(key, byte, affinity)
+    }
+
+    /// Unclipped window-point boxes `[x, y, w, h]` (one per visual row, in reading order, after
+    /// scrolling) covering model byte `range` of the text field named `key` (focused or not),
+    /// from the last layout. Accounts for concealed ranges, replacement pills, and IME preedit.
+    /// Returns an empty `Vec` for empty or reversed ranges, concealed-only ranges, missing or
+    /// secure fields, or fields using `El::text_geometry`. Inside handlers, call
+    /// [`Tx::text_range_rects`](crate::Tx::text_range_rects).
+    #[inline(always)]
+    pub fn text_range_rects(&self, key: &str, range: std::ops::Range<usize>) -> Vec<[f32; 4]> {
+        self.core().text_range_rects(key, range)
+    }
+
     /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
     /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
     /// [`Affinity`](crate::text::Affinity). Returns `None` when `key` is empty, missing,
@@ -396,6 +443,11 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn presented_pose(&self, key: &str) -> Option<Pose> { self.core().presented_pose(key) }
+
+    /// Extended display, border-gradient, and scroll/accessibility details for the presented
+    /// element keyed `key` (or key path / suffix, matching [`Self::presented_pose`]).
+    #[inline(always)]
+    pub fn element_details(&self, key: &str) -> Option<ElementDetails> { self.core().element_details(key) }
 
     /// The authored key of the non-exiting presented focused element, or the focused inline link's
     /// id, matching `rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)`

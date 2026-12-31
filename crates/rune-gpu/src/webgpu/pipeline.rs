@@ -8,6 +8,7 @@ use core::num::NonZeroU32;
 use std::rc::Rc;
 
 use js_sys::{Array, Object};
+use rune_alloc::SmallBuf;
 use rune_core::web_promise::JsFuture;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -141,6 +142,14 @@ impl WebGpuBindGroup {
     pub(crate) fn raw(&self) -> &GpuBindGroup { &self.raw }
     #[inline]
     pub(crate) fn buffers(&self) -> &[WebGpuBuffer] { &self.buffers }
+}
+
+#[inline]
+pub(super) fn empty_buffers() -> Rc<[WebGpuBuffer]> {
+    thread_local! {
+        static EMPTY: Rc<[WebGpuBuffer]> = Rc::from([]);
+    }
+    EMPTY.with(Rc::clone)
 }
 
 /// Concrete browser `GPUPipelineLayout` handle.
@@ -304,7 +313,7 @@ impl WebGpuDevice {
     #[must_use]
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> WebGpuBindGroup {
         let entries = Array::new_with_length(desc.entries.len() as u32);
-        let mut buffers = Vec::new();
+        let mut buffers: SmallBuf<WebGpuBuffer, 4> = SmallBuf::new();
         for (i, entry) in desc.entries.iter().enumerate() {
             let e = match &entry.resource {
                 BindingResource::Buffer(buf) => {
@@ -336,9 +345,14 @@ impl WebGpuDevice {
                 &entries,
             ),
         };
+        let buffers = if buffers.is_empty() {
+            empty_buffers()
+        } else {
+            buffers.with_slice(|slice| Rc::from(slice))
+        };
         WebGpuBindGroup {
             raw: Rc::new(raw),
-            buffers: Rc::from(buffers),
+            buffers,
         }
     }
 
@@ -406,6 +420,14 @@ impl WebGpuDevice {
                 .map_err(|err| classify_gpu_error(&err))?;
             Ok(WebGpuComputePipeline { raw: Rc::new(val.unchecked_into()) })
         }
+    }
+
+    /// Creates a no-op empty pipeline cache matching the native signature.
+    ///
+    /// Browser WebGPU manages pipeline caching internally.
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, _label: Label<'_>) -> PipelineCache {
+        PipelineCache
     }
 
     /// No-op pipeline cache creation matching the native signature.

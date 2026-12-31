@@ -63,20 +63,8 @@ pub fn context_menu(key: impl Into<String>, trigger: El, point: Option<PointerPr
     }
 }
 
-pub enum MenuEntry {
-    Item(Box<MenuItem>),
-    Separator,
-    Label(String),
-    /// Arbitrary row content rendered directly inside the menu's row column (for example a live
-    /// progress indicator or read-only status prompt).
-    Custom(El),
-}
-
-impl MenuEntry {
-    pub fn item(i: MenuItem) -> MenuEntry {
-        MenuEntry::Item(Box::new(i))
-    }
-}
+/// One entry in a [`Menu`], backed by [`headless::MenuEntry`].
+pub type MenuEntry = headless::MenuEntry<MenuItem>;
 
 /// A dropdown menu: `Menu::new("file").trigger(button).item(..).open(s.open).build(&kit, &mut layer)`.
 pub struct Menu {
@@ -541,20 +529,30 @@ impl Menu {
         });
         let mut list = col().key("rows").items_stretch().padding(pad);
         // Rows hear a resting pointer only when some row here has a submenu the menu controls:
-        // that row opens on it, and every other row closes the open one. Also reserve a trailing
-        // 16 pt accessory column on every row whenever any item in this menu has a check indicator
-        // or submenu chevron, so shortcuts end on one vertical edge across rows.
+        // that row opens on it, and every other row closes the open one. Reserve trailing 16 pt
+        // accessory spacer column(s) behind shortcuts/badges only when some row pairs a shortcut
+        // or badge with a trailing check indicator or submenu chevron; otherwise shortcuts and
+        // badges align flush to the trailing edge alongside lone checks or chevrons. When any row
+        // carries both a trailing check and a submenu, check-only rows still reserve the chevron
+        // column so trailing checkmarks stay aligned.
         let check_leading = look.check_placement.unwrap_or(mm.check_placement) == MenuCheckPlacement::Leading;
         let mut has_controlled_sub = false;
         let mut open_closers_vec: Vec<(usize, String, SetOpen)> = Vec::new();
         let mut has_checked_item = false;
-        let mut trailing_slots = 0u8;
+        let mut dual_trailing = false;
+        let mut meta_has_check = false;
+        let mut meta_has_sub = false;
         for (i, e) in self.entries.iter().enumerate() {
             if let MenuEntry::Item(item) = e {
-                if item.has_checked() {
-                    has_checked_item = true;
+                let item_checked = item.has_checked();
+                has_checked_item |= item_checked;
+                let item_check = !check_leading && item_checked;
+                let item_sub = item.sub.is_some();
+                dual_trailing |= item_check && item_sub;
+                if item.has_trailing_meta() {
+                    meta_has_check |= item_check;
+                    meta_has_sub |= item_sub;
                 }
-                trailing_slots = trailing_slots.max(item.trailing_slots(check_leading));
                 if let Some((_, open)) = &item.sub
                     && let Some(toggle) = &item.sub_toggle
                 {
@@ -566,6 +564,7 @@ impl Menu {
                 }
             }
         }
+        let trailing_slots = if dual_trailing && meta_has_check { 2 } else { u8::from(meta_has_check || meta_has_sub) };
         let leading_check = check_leading && has_checked_item;
         let (aim, aim_hold) =
             (has_controlled_sub || parent_menu_key.is_some()).then(aim::aim_store).unzip();
@@ -577,9 +576,20 @@ impl Menu {
         }
         let open_closers: Rc<[(usize, String, SetOpen)]> = open_closers_vec.into();
         let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
+        // Defer `role("group")` until an item follows so empty labels never emit empty groups.
+        enum PendingGroup {
+            Label(usize, String, El),
+            Active(El),
+        }
+        let flush = |list: El, pending: Option<PendingGroup>| match pending {
+            Some(PendingGroup::Label(_, _, label_row)) => list.child(label_row),
+            Some(PendingGroup::Active(g)) => list.child(g),
+            None => list,
+        };
         let mut mnemonics = Vec::new();
+        let mut group: Option<PendingGroup> = None;
         for (i, entry) in self.entries.into_iter().enumerate() {
-            list = list.child(match entry {
+            match entry {
                 MenuEntry::Item(item) => {
                     if let Some(target) = item.mnemonic_target(&self.key, i, tree, menu_closer) {
                         mnemonics.push(target);
@@ -587,42 +597,47 @@ impl Menu {
                     let hover = has_controlled_sub
                         .then_some(aim.as_ref())
                         .flatten()
-                        .map(|aim| RowHover {
-                            index: i,
-                            close: open_closers.clone(),
-                            menu_key: self.key.clone(),
-                            aim: aim.clone(),
-                        });
-                    item.build(
-                        k,
-                        MenuStyle { standard, look, leading_check, trailing_slots, show_cues },
-                        &self.key,
-                        i,
-                        hover,
-                        tree,
-                        menu_closer,
-                        layer,
-                    )
-                }
-                MenuEntry::Separator => {
-                    let color = if standard { c.border_weak } else { c.border_muted };
-                    let key = match self.sep_keys.iter().find(|(at, _)| *at == i) {
-                        Some((_, key)) => key.clone(),
-                        None => format!("sep{i}"),
-                    };
-                    el().key(key).h(1.0).mt(sep_above).mb(sep_below).ml(-pad).mr(-pad).fill(color).a11y_hidden()
-                }
-                MenuEntry::Label(l) => {
-                    let e = row().key(format!("label{i}")).center_y();
-                    if standard {
-                        e.px(8.0).py(4.0).child(text(l).font(k.ty.text_xsmall_medium).color(c.text_weak))
-                    } else {
-                        e.h(row_m.height).px(12.0).child(text(l).font(k.ty.small_medium).color(c.text_faint))
+                        .map(|aim| RowHover { index: i, close: open_closers.clone(), menu_key: self.key.clone(), aim: aim.clone() });
+                    let built = item.build(k, MenuStyle { standard, look, leading_check, trailing_slots, dual_trailing, show_cues }, &self.key, i, hover, tree, menu_closer, layer);
+                    match group.take() {
+                        Some(PendingGroup::Label(index, name, label_row)) => {
+                            let g = col()
+                                .key(format!("group{index}"))
+                                .items_stretch()
+                                .role("group")
+                                .label(name);
+                            group = Some(PendingGroup::Active(g.child(label_row).child(built)));
+                        }
+                        Some(PendingGroup::Active(g)) => {
+                            group = Some(PendingGroup::Active(g.child(built)));
+                        }
+                        None => list = list.child(built),
                     }
                 }
-                MenuEntry::Custom(e) => e,
-            });
+                MenuEntry::Separator => {
+                    list = flush(list, group.take());
+                    let color = if standard { c.border_weak } else { c.border_muted };
+                    let key = self.sep_keys.iter().find(|(at, _)| *at == i).map_or_else(|| format!("sep{i}"), |(_, key)| key.clone());
+                    list = list.child(el().key(key).h(1.0).mt(sep_above).mb(sep_below).ml(-pad).mr(-pad).fill(color).role("separator"));
+                }
+                MenuEntry::Label(l) => {
+                    list = flush(list, group.take());
+                    let e = row().key(format!("label{i}")).center_y();
+                    let label_row = if standard {
+                        e.px(8.0).py(4.0).child(text(l.clone()).font(k.ty.text_xsmall_medium).color(c.text_weak))
+                    } else {
+                        e.h(row_m.height).px(12.0).child(text(l.clone()).font(k.ty.small_medium).color(c.text_faint))
+                    }
+                    .a11y_hidden();
+                    group = Some(PendingGroup::Label(i, l, label_row));
+                }
+                MenuEntry::Custom(e) => {
+                    list = flush(list, group.take());
+                    list = list.child(e);
+                }
+            }
         }
+        list = flush(list, group);
         let mut frame = frame.child(fit_scroll_bar(k, &self.key, list));
         if let Some(aim) = aim {
             let layout_aim = aim.clone();

@@ -818,3 +818,156 @@ fn colon_sgr_truecolor_handles_nine_parts_and_rejects_omitted_channels() {
     let plain = AnsiLog::parse("\x1b[38:2::::mplain");
     assert!(plain.line(0).expect("line 0").is_plain());
 }
+
+#[test]
+fn osc8_links_levels_timestamps_paths_and_matching_lines() {
+    let mut log = AnsiLog::new();
+    log.push("see \x1b]8;id=1;https://example.com\x07\x1b[1mfi");
+    log.push("rst\x1b[0m\x1b]8;;\x07 and \x1b]8;;https://example.org\x1b\\sec\x1b]8;;\x1b\\ ");
+    log.push("\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07\n");
+    log.push("\x1b]8;;https://old.example\x07wip\x1b]8;;\x07\rplain\n");
+    let l0 = log.line(0).expect("line 0");
+    assert_eq!(l0.text(), "see first and sec bad");
+    assert!(!l0.is_plain());
+    assert_eq!(
+        l0.links(),
+        &[
+            AnsiLink { start: 4, end: 9, uri: "https://example.com".to_owned() },
+            AnsiLink { start: 14, end: 17, uri: "https://example.org".to_owned() },
+        ]
+    );
+    let l1 = log.line(1).expect("line 1");
+    assert_eq!(l1.text(), "plain");
+    assert!(l1.links().is_empty());
+    assert!(l1.is_plain());
+
+    // Unsafe schemes close any previously open link without attaching the rejected URI.
+    let spoof = AnsiLog::parse("\x1b]8;;https://ok.example\x07ok\x1b]8;;data:text/html,x\x07nope\x1b]8;;\x07");
+    assert_eq!(spoof.line(0).unwrap().links().len(), 1);
+
+    let structured = AnsiLog::parse(concat!(
+        "2026-12-18T12:34:56.789Z INFO started\n",
+        "[12:34:57.001] WARN slow query\n",
+        "ERROR failed at src/main.rs:42:7 (see https://example.com/a.rs)\n",
+        "error_count=0 ok\n",
+    ));
+    let s0 = structured.line(0).unwrap();
+    assert_eq!(s0.level(), Some(LogLevel::Info));
+    assert_eq!(s0.timestamp().map(|r| &s0.text()[r]), Some("2026-12-18T12:34:56.789Z"));
+    let s1 = structured.line(1).unwrap();
+    assert_eq!(s1.level(), Some(LogLevel::Warn));
+    assert_eq!(s1.timestamp().map(|r| &s1.text()[r]), Some("12:34:57.001"));
+    assert_eq!(structured.line(2).unwrap().level(), Some(LogLevel::Error));
+    assert_eq!(structured.line(3).unwrap().level(), None);
+
+    assert_eq!(
+        detect_file_paths(structured.line(2).unwrap().text()),
+        vec![FilePathSpan { range: 16..32, path: "src/main.rs".to_owned(), line: Some(42), column: Some(7) }]
+    );
+    assert_eq!(structured.matching_lines(Some(LogLevel::Warn), None, false), vec![1, 2]);
+    assert_eq!(structured.matching_lines(Some(LogLevel::Warn), Some("QUERY"), false), vec![1]);
+    assert_eq!(structured.matching_lines(Some(LogLevel::Warn), Some("QUERY"), true), Vec::<usize>::new());
+    assert_eq!(detect_file_paths(")]}>"), Vec::<FilePathSpan>::new());
+    assert_eq!(
+        detect_file_paths("(src/a.rs:1) [src/b.rs] {src/c.rs} <src/d.rs>")
+            .into_iter()
+            .map(|s| (s.path, s.line))
+            .collect::<Vec<_>>(),
+        vec![
+            ("src/a.rs".to_owned(), Some(1)),
+            ("src/b.rs".to_owned(), None),
+            ("src/c.rs".to_owned(), None),
+            ("src/d.rs".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn osc8_rejects_whitespace_controls_and_invalid_schemes_while_keeping_valid_uris() {
+    let rejected = [
+        // Direct and mixed-case denylisted schemes
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,x",
+        "vbscript:msgbox(1)",
+        // Leading ASCII space bypasses (issue #12250)
+        " javascript:alert(1)",
+        "   JaVaScRiPt:alert(1)",
+        " data:text/html,<svg onload=alert(1)>",
+        " data:text/html,x",
+        " vbscript:msgbox(1)",
+        // Leading Unicode whitespace
+        "\u{00a0}javascript:alert(1)",
+        "\u{2003}data:text/plain,x",
+        "\u{3000}vbscript:msgbox(1)",
+        "\u{00a0}https://example.com",
+        // C0, DEL, and C1 control characters
+        "\tjavascript:alert(1)",
+        "\x01javascript:alert(1)",
+        "\x7fjavascript:alert(1)",
+        "\u{0085}javascript:alert(1)",
+        "\u{009b}javascript:alert(1)",
+        "\thttps://example.com",
+        "\u{0085}https://example.com",
+        // Invisible/non-token scheme chars and embedded whitespace
+        "\u{feff}javascript:alert(1)",
+        "java\u{200b}script:alert(1)",
+        "java script:alert(1)",
+        "https://example.com/a b",
+        // Whitespace-only, scheme-less, invalid scheme, or empty body
+        "   ",
+        "//evil.example/path",
+        "/etc/passwd",
+        "relative/path",
+        ":alert(1)",
+        "1abc:foo",
+        "c:/Windows/System32",
+        "http:",
+        "javascript:",
+    ];
+
+    for uri in rejected {
+        for (term_name, term) in [("BEL", "\x07"), ("ST", "\x1b\\")] {
+            let mut log = AnsiLog::new();
+            log.push(&format!("\x1b]8;;{uri}{term}label\x1b]8;;{term}\n"));
+            log.finish();
+            let line = log.line(0).expect("line 0");
+            assert_eq!(line.text(), "label", "uri={uri:?} term={term_name}");
+            assert!(
+                line.links().is_empty(),
+                "expected rejected OSC 8 link for uri={uri:?} ({term_name}), got {:?}",
+                line.links()
+            );
+        }
+    }
+
+    // Rejected leading-space URI closes any previously open link without attaching the bad URI.
+    let closed = AnsiLog::parse(
+        "\x1b]8;;https://ok.example\x07ok\x1b]8;; javascript:alert(1)\x07nope\x1b]8;;\x07",
+    );
+    assert_eq!(
+        closed.line(0).expect("line 0").links(),
+        &[AnsiLink { start: 0, end: 2, uri: "https://ok.example".to_owned() }]
+    );
+
+    // Valid RFC 3986 URIs (including terminal file:// and editor deep links) continue to work.
+    let accepted = [
+        ("https://example.com/path?a=1&b=2#frag", "https://example.com/path?a=1&b=2#frag"),
+        ("http://example.com", "http://example.com"),
+        ("file:///repo/src/lib.rs", "file:///repo/src/lib.rs"),
+        ("mailto:user@example.com", "mailto:user@example.com"),
+        ("vscode://file/src/lib.rs:10:5", "vscode://file/src/lib.rs:10:5"),
+        ("custom+v1.0-rc:target", "custom+v1.0-rc:target"),
+        (" https://example.com/trimmed ", "https://example.com/trimmed"),
+    ];
+    for (raw, expected) in accepted {
+        for (term_name, term) in [("BEL", "\x07"), ("ST", "\x1b\\")] {
+            let log = AnsiLog::parse(&format!("\x1b]8;;{raw}{term}go\x1b]8;;{term}"));
+            assert_eq!(
+                log.line(0).expect("line 0").links(),
+                &[AnsiLink { start: 0, end: 2, uri: expected.to_owned() }],
+                "raw={raw:?} term={term_name}"
+            );
+        }
+    }
+}

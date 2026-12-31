@@ -51,8 +51,11 @@ pub(crate) const fn default_wgpu_backends_for(windows: bool) -> crate::Backends 
     if windows { crate::Backends::DX12 } else { crate::Backends::all() }
 }
 
-/// Parses an explicit wgpu backend override from `RUNE_GPU_BACKEND` (`"gl"` or `"gles"`,
-/// case-insensitive). Returns `None` for `"wgpu"`, `"metal"`, unset, or unrecognized values.
+/// Parses the legacy `RUNE_GPU_BACKEND` override (`"gl"` or `"gles"`, case-insensitive).
+/// Returns `None` for `"wgpu"`, `"metal"`, unset, or unrecognized values.
+///
+/// Note: the GL/GLES backend was retired in #8098; Linux and Android ship only the direct Vulkan
+/// backend (plus the software `CpuPainter` fallback), so `Backends::GL` yields no adapters.
 pub fn wgpu_backends_override_for(env: Option<&str>) -> Option<crate::Backends> {
     match env.map(str::trim) {
         Some(val) if val.eq_ignore_ascii_case("gl") || val.eq_ignore_ascii_case("gles") => {
@@ -84,10 +87,8 @@ pub fn active_wgpu_backends_for(
     default_wgpu_backends_for(windows)
 }
 
-/// The initial wgpu backend mask for instance creation: honors `RUNE_GPU_BACKEND=gl` / `gles`
-/// on Linux and Android (where `wgpu/gles` is compiled in), keeps Linux strictly
-/// `Backends::VULKAN` by default so healthy Vulkan machines never eagerly initialize EGL (GL
-/// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
+/// The initial backend mask for instance creation: returns `Backends::VULKAN` on Linux and Android
+/// (the GL/GLES backend was retired in #8098; non-Vulkan hosts fall back to `CpuPainter`), and uses
 /// [`default_wgpu_backends`] elsewhere.
 pub fn active_wgpu_backends() -> crate::Backends {
     if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
@@ -115,9 +116,10 @@ pub fn linux_lazy_gl_enabled() -> bool {
     linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())
 }
 
-/// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
-/// Vulkan first, then GLES. Using a separate cached `wgpu::Instance` per backend ensures Vulkan
-/// and EGL never attach HAL surfaces to the same `ANativeWindow` concurrently (`EGL_BAD_ALLOC`).
+/// Ordered single-backend masks probed sequentially for Android `ANativeWindow` surfaces.
+/// The trailing `Backends::GL` slot is retained for compatibility with existing multi-backend
+/// selection helpers/tests; since #8098 retired GLES, only the direct Vulkan backend produces
+/// adapters on Android and non-Vulkan devices fall back to `CpuPainter`.
 pub const ANDROID_SURFACE_BACKENDS: [crate::Backends; 2] = [
     crate::Backends::VULKAN,
     crate::Backends::GL,
@@ -275,7 +277,7 @@ pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables
     // whenever the driver has them; the feature only lets wgpu import with them.
     #[cfg(target_os = "linux")]
-    return crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    return adapter.features() & crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
     #[cfg(not(target_os = "linux"))]
     crate::Features::empty()
 }
@@ -423,7 +425,7 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
 #[cold]
 #[inline(never)]
 fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
-    eprintln!("rune: {message}");
+    rune_core::eprintln_lossy!("rune: {message}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -439,7 +441,7 @@ fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &
 fn report_metal_feature_missing() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureMissing,
-        "GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu",
+        "GpuBackend::Metal needs Rune's `metal-backend` feature; no fallback GPU backend available",
     );
 }
 
@@ -448,7 +450,7 @@ fn report_metal_feature_missing() {
 fn report_metal_unavailable(reason: &str) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendUnavailable,
-        &format!("Rune's Metal backend could not initialize ({reason}); drawing with wgpu"),
+        &format!("Rune's Metal backend could not initialize ({reason}); no fallback GPU backend available"),
     );
 }
 
@@ -458,7 +460,7 @@ fn report_metal_unavailable(reason: &str) {
 fn report_metal_os_unsupported() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendOsUnsupported,
-        &format!("Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; drawing with wgpu"),
+        &format!("Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; no fallback GPU backend available"),
     );
 }
 
@@ -468,7 +470,7 @@ fn report_metal_os_unsupported() {
 fn report_metal_feature_fallback(missing: crate::Features) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,
-        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"),
+        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; no fallback GPU backend available"),
     );
 }
 

@@ -3,7 +3,9 @@
 //! Multi-format clipboard offers ([`ClipboardOffer`]), lazy MIME providers, ownership-loss
 //! notices, and cross-platform MIME / URI-list helpers.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::sync::lock_unpoisoned;
@@ -18,6 +20,104 @@ pub const MAX_FORMAT_BYTES: usize = 32 * 1024 * 1024;
 pub use super::mime::{MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST};
 #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
 pub const MIME_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+static NEXT_OFFER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque, process-unique identity returned when publishing a [`ClipboardOffer`].
+///
+/// Pass this token to `Tx::clear_clipboard_offer_if` or
+/// `clipboard_clear_offer_if` to withdraw that exact offer only
+/// while it is still the active owned clipboard offer. A stale token (after a newer in-app copy or
+/// an external application's replacement) is a no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClipboardOfferToken(NonZeroU64);
+
+impl ClipboardOfferToken {
+    /// Mints a fresh, non-zero, process-unique offer token.
+    #[doc(hidden)]
+    pub fn next() -> Self {
+        loop {
+            let raw = NEXT_OFFER_TOKEN.fetch_add(1, Ordering::Relaxed);
+            if let Some(nz) = NonZeroU64::new(raw) {
+                return Self(nz);
+            }
+        }
+    }
+
+    /// Raw non-zero integer representation for lock-free atomic slots.
+    #[doc(hidden)]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Coalesced pending `Tx::clear_clipboard_offer` / `Tx::clear_clipboard_offer_if` requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ClearOfferRequest {
+    #[default]
+    None,
+    /// Withdraw whichever non-secret offer this process last wrote.
+    Any,
+    /// Withdraw only if the active owned non-secret offer matches one of these tokens.
+    Tokens(Vec<ClipboardOfferToken>),
+}
+
+impl ClearOfferRequest {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn push(&mut self, token: Option<ClipboardOfferToken>) {
+        match (self, token) {
+            (slot, None) => *slot = Self::Any,
+            (Self::Any, Some(_)) => {}
+            (slot @ Self::None, Some(t)) => *slot = Self::Tokens(vec![t]),
+            (Self::Tokens(list), Some(t)) => {
+                if !list.contains(&t) {
+                    list.push(t);
+                }
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        match other {
+            Self::None => {}
+            Self::Any => *self = Self::Any,
+            Self::Tokens(tokens) => {
+                for t in tokens {
+                    self.push(Some(t));
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when this request would withdraw a pending non-secret offer carrying `token`.
+    pub fn matches(&self, token: Option<ClipboardOfferToken>) -> bool {
+        let Some(token) = token else { return false };
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Tokens(list) => list.contains(&token),
+        }
+    }
+
+    /// Visits each withdrawal target (`None` for unconditional owned-offer clear, `Some(t)` for a
+    /// specific offer token).
+    pub fn for_each(self, mut f: impl FnMut(Option<ClipboardOfferToken>)) {
+        match self {
+            Self::None => {}
+            Self::Any => f(None),
+            Self::Tokens(list) => {
+                for t in list {
+                    f(Some(t));
+                }
+            }
+        }
+    }
+}
 
 /// Which X11 / Wayland selection a clipboard read targets.
 #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
@@ -443,6 +543,38 @@ pub fn match_mime<'a>(offered: &'a [String], requested: &str) -> Option<&'a str>
     mime::match_offered(offered.iter().map(String::as_str), requested)
 }
 
+/// Reads the first advertised MIME matching `requested` in [`match_mime`] preference order that
+/// returns `Some(bytes)`, preserving exact offered target casing (X11 atoms are case-sensitive)
+/// and deduplicating exact strings so each offered target is queried at most once.
+///
+/// Only canonical plain-text requests (`text/plain` or `text/plain;charset=utf-8`) fall back
+/// across multiple advertised aliases; explicit targets such as `STRING`, `TEXT`, or
+/// `UTF8_STRING` query only the exact requested target so callers never receive differently
+/// encoded raw bytes on refusal.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+pub(super) fn read_matching_mime(
+    offered: &[String],
+    requested: &str,
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let canonical_plain = requested.eq_ignore_ascii_case(MIME_TEXT_UTF8)
+        || requested.eq_ignore_ascii_case(MIME_TEXT_PLAIN);
+    if !canonical_plain {
+        return offered.iter().any(|m| m == requested).then(|| read(requested)).flatten();
+    }
+    let mut tried: Vec<&str> = Vec::new();
+    while let Some(matched) = mime::match_offered(
+        offered.iter().map(String::as_str).filter(|m| !tried.contains(m)),
+        requested,
+    ) {
+        if let Some(bytes) = read(matched) {
+            return Some(bytes);
+        }
+        tried.push(matched);
+    }
+    None
+}
+
 /// Assembles a [`ClipboardContent`] from `offered` MIME types (`available_formats()`) by reading
 /// only advertised forms (or probing UTF-8/plain text directly when `offered` is empty, e.g. a
 /// legacy X11 client that rejects `TARGETS`).
@@ -463,20 +595,30 @@ pub(super) fn assemble_offered_content(
             })
             .map(rune_core::zeroize::Zeroizing::new)
     } else {
-        match_mime(&offered, MIME_TEXT_UTF8)
-            .and_then(|matched| read_matched(MIME_TEXT_UTF8, matched))
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(rune_core::zeroize::Zeroizing::new)
+        read_matching_mime(&offered, MIME_TEXT_UTF8, |matched| {
+            read_matched(MIME_TEXT_UTF8, matched)
+        })
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(rune_core::zeroize::Zeroizing::new)
     };
     let html = (!offered.is_empty())
         .then(|| match_mime(&offered, MIME_HTML))
         .flatten()
         .and_then(|matched| read_matched(MIME_HTML, matched))
         .and_then(|b| String::from_utf8(b).ok());
-    let png = (all && !offered.is_empty())
-        .then(|| match_mime(&offered, MIME_PNG))
-        .flatten()
-        .and_then(|matched| read_matched(MIME_PNG, matched));
+    let image = if all && !offered.is_empty() {
+        const MIME_BMP: &str = "image/bmp";
+        match_mime(&offered, MIME_PNG)
+            .and_then(|matched| read_matched(MIME_PNG, matched))
+            .and_then(decode_offered_image)
+            .or_else(|| {
+                match_mime(&offered, MIME_BMP)
+                    .and_then(|matched| read_matched(MIME_BMP, matched))
+                    .and_then(decode_offered_image)
+            })
+    } else {
+        None
+    };
     let (files, url) = (all && !offered.is_empty())
         .then(|| match_mime(&offered, MIME_URI_LIST))
         .flatten()
@@ -491,12 +633,48 @@ pub(super) fn assemble_offered_content(
     ClipboardContent::from_read_forms(ReadForms {
         text,
         html,
-        png,
+        image,
         files,
         url,
         offered_types,
         ..ReadForms::default()
     })
+}
+
+/// Decodes bytes advertised under `image/png` (or a fallback `image/bmp` target): keeps valid PNG
+/// bytes untouched, and converts non-PNG raster bytes (such as BMP served under `image/png` by
+/// Linux apps like WeChat) to upright straight-alpha sRGB PNG through `rune-image` using its
+/// enabled codecs and default [`rune_image::ImageLimits`] (8192 px/side, 64 MP, 256 MiB).
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+pub(super) fn decode_offered_image(bytes: Vec<u8>) -> Option<ClipboardImage> {
+    if bytes.is_empty() || bytes.len() > super::MAX_IMAGE_BYTES {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ClipboardImage::from_png(bytes);
+    }
+    #[cfg(any(
+        all(test, not(target_arch = "wasm32")),
+        all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+    ))]
+    {
+        let (w, h, rgba) = rune_image::raster_rgba_contain(
+            &bytes,
+            u32::MAX,
+            u32::MAX,
+            rune_image::ImageLimits::new(),
+        )
+        .ok()?;
+        drop(bytes);
+        ClipboardImage::from_rgba(w, h, &rgba)
+    }
+    #[cfg(not(any(
+        all(test, not(target_arch = "wasm32")),
+        all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+    )))]
+    {
+        None
+    }
 }
 
 /// Deduplicates and filters a list of advertised MIME type names while preserving first-seen order.

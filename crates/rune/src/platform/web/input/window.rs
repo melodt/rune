@@ -1,6 +1,7 @@
 //! Winit window events on the web: the pointer, wheel, keys and touches the canvas hears,
 //! committed inside the DOM handler when the input needs a user activation.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
 use rune_window::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
@@ -11,6 +12,18 @@ use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
+    /// Resolves a canvas-relative CSS-pixel `WheelEvent` coordinate into a view-space point.
+    /// Returns `Ok(None)` when no coordinate was captured (or pointer lock pins the target), and
+    /// `Err(())` when a captured coordinate fell off the installed pointer map.
+    pub(super) fn resolve_wheel_point(&mut self, raw: Option<(f32, f32)>) -> Result<Option<(f32, f32)>, ()> {
+        let Some((wx, wy)) = raw else { return Ok(None) };
+        match self.app.map_window_point(wx, wy) {
+            Some(pt) => Ok(Some(pt)),
+            None if self.app.rt().pointer_locked() => Ok(None),
+            None => Err(()),
+        }
+    }
+
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
         // Safari/WebKit trackpad GestureEvent forwarding wakes `window_input` via a zero-delta
         // synthetic `wheel` event without polluting `wheelMetaQueue`.
@@ -41,16 +54,21 @@ impl Running {
             sync_wheel(&self.input.handle, true);
             return false;
         }
-        let wheel_meta = match event {
+        let (wheel_meta, wheel_point) = match event {
             WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
                 let scale = window.scale_factor();
-                (scale.is_finite() && scale > 0.0)
-                    .then(|| super::take_web_wheel_meta(&self.input.handle, pos.x / scale, pos.y / scale))
-                    .flatten()
+                if scale.is_finite() && scale > 0.0 {
+                    super::take_web_wheel_meta(&self.input.handle, 0, pos.x / scale, pos.y / scale)
+                } else {
+                    (None, None)
+                }
             }
-            _ => None,
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(dx, dy), .. } => {
+                super::take_web_wheel_meta(&self.input.handle, 1, f64::from(*dx), f64::from(*dy))
+            }
+            _ => (None, None),
         };
-        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
+        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta, wheel_point) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
@@ -134,17 +152,17 @@ impl Running {
                     }
                     crate::input::host_events::ButtonAction::SecondaryDown => {
                         // The browser's own menu opens where Rune's doesn't (bridge.js).
-                        sync_secondary(&self.input.handle, self.app.rt().secondary_claim());
+                        sync_secondary(&self.input.handle, self.app.rt().secondary_claim_web());
                     }
                     crate::input::host_events::ButtonAction::SecondaryUp
                     | crate::input::host_events::ButtonAction::OtherDown(_)
                     | crate::input::host_events::ButtonAction::OtherUp(_) => {}
                 }
             }
-            WindowEvent::MouseWheel { delta, phase, .. } => {
+            WindowEvent::MouseWheel { delta, phase, inverted, .. } => {
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
-                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let input = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta, phase, cancelled, scale,
@@ -153,7 +171,11 @@ impl Running {
                     points,
                     wheel_meta,
                 );
-                let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
+                let Ok(point) = self.resolve_wheel_point(wheel_point) else {
+                    if !self.input.fit_height { sync_wheel(&self.input.handle, false); }
+                    return false;
+                };
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel_at(self.app.rt_mut(), input, self.input.document, self.input.fit_height, *inverted, point);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if !redraw { return false; }
             }
@@ -201,6 +223,9 @@ impl Running {
                     None => (self.app.rt().now_clock(), performance_now()),
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
+                let pan_pose_before = (is_finger && matches!(touch.phase, TouchPhase::Moved))
+                    .then(|| self.app.rt().touch_pan_pose(touch.id))
+                    .flatten();
                 let was_select_drag = self.app.rt().touch_in_select_drag();
                 let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
                     (touch.location.x, touch.location.y),
@@ -213,12 +238,12 @@ impl Running {
                         .then(|| self.app.map_window_point((tx / surf_scale) as f32, (ty / surf_scale) as f32))
                         .flatten();
                     let rt = self.app.rt();
-                    let before = rt.touch_selection_snapshot();
-                    let had_range = before.is_some_and(|s| matches!(
-                        s.kind,
+                    let before = rt.touch_selection_kind_and_rev();
+                    let had_range = before.is_some_and(|(k, _)| matches!(
+                        k,
                         crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                     ));
-                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
+                    touch_end_range_before = Some((had_range, before.map(|(_, rev)| rev), was_select_drag));
                     touch_end_guard = Some((
                         rt.touch_suppresses_activation(),
                         rt.touch_release_is_moved_gesture(touch.id, release_pos),
@@ -254,9 +279,18 @@ impl Running {
                         was_select_drag,
                     );
                     immediate = plan.immediate;
-                    touch_scroll_only = plan.scroll_only
-                        && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
+                    touch_scroll_only = false;
                 } else {
+                    if web_math::focus_policy::should_skip_noop_web_touch_move(
+                        matches!(touch.phase, TouchPhase::Moved),
+                        is_finger,
+                        pan_pose_before,
+                        pan_pose_before.and_then(|_| self.app.rt().touch_pan_pose(touch.id)),
+                        was_select_drag,
+                        touch_select_active,
+                    ) {
+                        return false;
+                    }
                     touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 }
             }
@@ -265,7 +299,7 @@ impl Running {
         // Moves and wheels are coalesced by rAF. Only activation-sensitive input must
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
-            self.app.frame(0.0);
+            self.commit_event_frame();
             if let Some((suppress, was_gesture, gen_before)) = touch_end_guard {
                 activate = web_math::focus_policy::resolve_web_touch_end_activate(
                     self.app.rt(),
@@ -284,12 +318,12 @@ impl Running {
             }
             self.commit_requests(window);
             if let Some((had_range, rev_before, ended_select_drag)) = touch_end_range_before {
-                let after = self.app.rt().touch_selection_snapshot();
-                let has_range = after.is_some_and(|s| matches!(
-                    s.kind,
+                let after = self.app.rt().touch_selection_kind_and_rev();
+                let has_range = after.is_some_and(|(k, _)| matches!(
+                    k,
                     crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                 ));
-                if has_range && (ended_select_drag || !had_range || after.map(|s| s.revision) != rev_before) {
+                if has_range && (ended_select_drag || !had_range || after.map(|(_, rev)| rev) != rev_before) {
                     self.input.touch_selection.note_touch_selection();
                 }
             }

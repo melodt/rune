@@ -5,6 +5,7 @@
 //! `0x0`) still run `on_ready` and an initial covered `AppSpec::poll` without configuring a
 //! WebGPU swapchain, allocating a CPU backing store, or marking `web.first.presented`.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::time::Duration;
 
 use rune_window::window::Window;
@@ -25,7 +26,7 @@ impl Running {
     #[inline]
     pub(super) fn is_covered_now(&self) -> bool {
         web_math::web_surface_covered(
-            !self.shared.is_visible(),
+            self.is_doc_hidden(),
             self.suspended,
             self.raf_wake.is_occluded(),
         )
@@ -59,6 +60,7 @@ impl Running {
     /// input arriving with Frame 0 is handled first and `self.running` is never borrowed when the
     /// callback runs.
     pub(super) fn fire_on_ready_once(&mut self) {
+        self.window_handle.set_ready(true);
         let Some(mut ready) = self.on_ready.take() else {
             return;
         };

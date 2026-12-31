@@ -18,7 +18,10 @@ use super::DecodedRgba;
 use super::over_budget;
 
 #[cfg(feature = "png")]
-pub use super::png::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
+pub use super::png::{
+    ColorSpaceConversion, PngDecodeOptions, png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8,
+    png_rgba8_with_limits, png_rgba8_with_options,
+};
 
 /// Decoded still raster pixels in straight-alpha RGBA8 together with colour gamut and optional
 /// preserved oriented source `intrinsic` size (populated by `load_resized` / `file_resized`).
@@ -65,7 +68,13 @@ pub(crate) fn oriented_intrinsic(
     }
 }
 
-/// Straight-alpha RGBA8 pixel buffer returned by [`png_rgba8`] without exposing `image::RgbaImage`.
+/// Straight-alpha RGBA8 pixel buffer returned by `png_rgba8` and `png_rgba8_with_options` without
+/// exposing `image::RgbaImage`.
+///
+/// The buffer carries no colour-space tag: `png_rgba8` (and `png_rgba8_with_options` with
+/// `ColorSpaceConversion::Default`) converts embedded Display P3 / BT.2020 `cICP` tags and
+/// RGB/Gray ICC profiles to sRGB, whereas `ColorSpaceConversion::None` preserves the PNG's encoded
+/// channel values (which may not be sRGB).
 ///
 /// Mirrors the subset of `image::RgbaImage` methods used across Rune crates (`dimensions`, `width`,
 /// `height`, `as_raw`, `into_raw`, `get_pixel`, `pixels`, `pixels_mut`).
@@ -302,8 +311,11 @@ pub(super) fn decode_still_raster_with_limits(
     )))
 }
 
-/// Cross-platform decoder for embedded `data:image/{png,jpeg,gif,webp}` rasters inside SVG
-/// documents (works identically on native and browser `wasm32` when `svg-raster` is enabled).
+/// Decodes embedded `data:image/*` rasters inside SVG documents when `svg-raster` is enabled.
+///
+/// Supports PNG, JPEG, GIF, and WebP on native and non-browser `wasm32` targets. On browser
+/// `wasm32`, only PNG (via `rune-codecs::png`) is decoded synchronously; JPEG, GIF, and WebP are
+/// omitted to match the `jpeg`/`gif`/`webp` codec contract and return `Err`.
 #[cfg(feature = "svg-raster")]
 pub(crate) fn decode_svg_embedded_raster(
     bytes: &[u8],
@@ -314,16 +326,19 @@ pub(crate) fn decode_svg_embedded_raster(
             .expect("always alive")
             .map(StillRaster::into_rgba);
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bytes.starts_with(&[0xff, 0xd8]) {
         return super::jpeg::decode_jpeg_alive(bytes, budget, None, &|| true)
             .expect("always alive")
             .map(StillRaster::into_rgba);
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return super::webp::decode_webp_alive(bytes, budget, None, &|| true)
             .expect("always alive")
             .map(StillRaster::into_rgba);
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return super::gif::decode_gif(bytes, budget, None);
     }

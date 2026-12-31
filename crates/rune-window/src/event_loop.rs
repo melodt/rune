@@ -313,6 +313,12 @@ impl<T: Send + 'static> EventLoop<T> {
         self.inner.set_control_flow(control_flow);
     }
 
+    /// Returns the native I/O source registry for this event loop when supported by the backend.
+    #[inline]
+    pub fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> {
+        self.inner.io_source_registry()
+    }
+
     /// Runs the event loop until exit, dispatching callbacks to `app`.
     #[inline]
     pub fn run_app<A: ApplicationHandler<T>>(self, app: &mut A) -> Result<(), EventLoopError> {
@@ -479,6 +485,27 @@ pub trait ApplicationHandler<T: 'static = ()> {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
         let _ = event_loop;
     }
+
+    /// Emitted on the event-loop thread when a registered native I/O source becomes ready.
+    fn io_source_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: crate::io_source::IoSourceEvent,
+    ) {
+        let _ = (event_loop, event);
+    }
+
+    /// Emitted synchronously on macOS when pre-menu Command-Q interception is armed, before
+    /// AppKit's `NSMenu` handles the key equivalent. Return `true` to consume `Pressed`.
+    fn macos_quit_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        phase: crate::platform::macos::QuitKeyPhase,
+    ) -> bool {
+        let _ = (event_loop, window_id, phase);
+        false
+    }
 }
 
 impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for &mut A {
@@ -508,6 +535,21 @@ impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for &m
     }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
         (**self).memory_warning(event_loop);
+    }
+    fn io_source_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: crate::io_source::IoSourceEvent,
+    ) {
+        (**self).io_source_event(event_loop, event);
+    }
+    fn macos_quit_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        phase: crate::platform::macos::QuitKeyPhase,
+    ) -> bool {
+        (**self).macos_quit_key(event_loop, window_id, phase)
     }
 }
 

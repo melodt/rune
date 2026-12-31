@@ -87,6 +87,25 @@ impl ObjectId {
             }
         }
     }
+
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        if path == ROOT_PATH {
+            return Some(Self::Root);
+        }
+        let (adapter, node) = path.strip_prefix(ACCESSIBLE_PATH_PREFIX)?.split_once('/')?;
+        let is_canonical = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
+        if !is_canonical(adapter) || !is_canonical(node) {
+            return None;
+        }
+        Some(Self::Node {
+            adapter: adapter.parse().ok()?,
+            node: NodeId(node.parse().ok()?),
+        })
+    }
 }
 
 /// D-Bus `(so)` object reference used across AT-SPI2 replies, signals, and cache items.
@@ -398,12 +417,12 @@ pub(crate) enum AtspiRole {
     Separator = 50, Slider = 51, SpinButton = 52, StatusBar = 54, Table = 55, TableCell = 56,
     Terminal = 60, ToggleButton = 62, ToolBar = 63, ToolTip = 64, Tree = 65, TreeTable = 66,
     Unknown = 67, Window = 69, Extended = 70, Header = 71, Footer = 72, Paragraph = 73,
-    Application = 75, Entry = 79, DocumentFrame = 82, Heading = 83,
+    Application = 75, Embedded = 78, Entry = 79, DocumentFrame = 82, Heading = 83,
     Section = 85, Form = 87, Link = 88, TableRow = 90, TreeItem = 91,
     DocumentWeb = 95, Comment = 97, ListBox = 98, Notification = 101, LevelBar = 103,
     BlockQuote = 105, Article = 109, Landmark = 110,
     Log = 111, Timer = 115, Static = 116, DescriptionList = 121,
-    DescriptionTerm = 122, DescriptionValue = 123,
+    DescriptionTerm = 122, DescriptionValue = 123, Mark = 127,
 }
 
 impl DbusEncode for AtspiRole {
@@ -416,20 +435,21 @@ impl DbusEncode for AtspiRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum State {
-    Active = 1, Busy = 3, Checked = 4, Defunct = 6, Editable = 7, Enabled = 8, Focusable = 11,
-    Focused = 12, Horizontal = 14, Modal = 16, MultiLine = 17, Multiselectable = 18, Pressed = 20,
-    Selectable = 22, Selected = 23, Sensitive = 24, Showing = 25, SingleLine = 26, Vertical = 29,
-    Visible = 30, Indeterminate = 32, Required = 33, SelectableText = 38, Checkable = 41,
-    ReadOnly = 43,
+    Active = 1, Busy = 3, Checked = 4, Defunct = 6, Editable = 7, Enabled = 8, Expandable = 9,
+    Expanded = 10, Focusable = 11, Focused = 12, Horizontal = 14, Modal = 16, MultiLine = 17,
+    Multiselectable = 18, Pressed = 20, Selectable = 22, Selected = 23, Sensitive = 24,
+    Showing = 25, SingleLine = 26, Vertical = 29, Visible = 30, Indeterminate = 32, Required = 33,
+    SelectableText = 38, Checkable = 41, ReadOnly = 43,
 }
 
 impl State {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 27] = [
         Self::Active, Self::Busy, Self::Checked, Self::Defunct, Self::Editable, Self::Enabled,
-        Self::Focusable, Self::Focused, Self::Horizontal, Self::Modal, Self::MultiLine,
-        Self::Multiselectable, Self::Pressed, Self::Selectable, Self::Selected, Self::Sensitive,
-        Self::Showing, Self::SingleLine, Self::Vertical, Self::Visible, Self::Indeterminate,
-        Self::Required, Self::SelectableText, Self::Checkable, Self::ReadOnly,
+        Self::Expandable, Self::Expanded, Self::Focusable, Self::Focused, Self::Horizontal,
+        Self::Modal, Self::MultiLine, Self::Multiselectable, Self::Pressed, Self::Selectable,
+        Self::Selected, Self::Sensitive, Self::Showing, Self::SingleLine, Self::Vertical,
+        Self::Visible, Self::Indeterminate, Self::Required, Self::SelectableText, Self::Checkable,
+        Self::ReadOnly,
     ];
 
     #[inline] pub(crate) const fn bit(self) -> u64 { 1u64 << (self as u8) }
@@ -442,6 +462,8 @@ impl State {
             Self::Defunct => "defunct",
             Self::Editable => "editable",
             Self::Enabled => "enabled",
+            Self::Expandable => "expandable",
+            Self::Expanded => "expanded",
             Self::Focusable => "focusable",
             Self::Focused => "focused",
             Self::Horizontal => "horizontal",
@@ -473,6 +495,7 @@ impl StateSet {
     #[inline] pub(crate) const fn from_state(state: State) -> Self { Self(state.bit()) }
     #[inline] pub(crate) fn insert(&mut self, state: State) { self.0 |= state.bit(); }
     #[inline] pub(crate) const fn contains(self, state: State) -> bool { (self.0 & state.bit()) != 0 }
+    #[inline] pub(crate) const fn bits(self) -> u64 { self.0 }
 
     pub(crate) fn iter(self) -> impl Iterator<Item = State> {
         let bits = self.0;
@@ -501,14 +524,15 @@ impl DbusEncode for StateSet {
 pub(crate) enum Interface {
     Accessible = 1 << 0, Action = 1 << 1, Application = 1 << 2, Component = 1 << 3,
     Document = 1 << 4, EditableText = 1 << 5, Hyperlink = 1 << 6, Image = 1 << 7,
-    Selection = 1 << 8, TableCell = 1 << 9, Text = 1 << 10, Value = 1 << 11,
+    Selection = 1 << 8, TableCell = 1 << 9, Text = 1 << 10, Value = 1 << 11, Table = 1 << 12,
+    Hypertext = 1 << 13, Collection = 1 << 14,
 }
 
 impl Interface {
-    const ALL: [Self; 12] = [
-        Self::Accessible, Self::Action, Self::Application, Self::Component, Self::Document,
-        Self::EditableText, Self::Hyperlink, Self::Image, Self::Selection, Self::TableCell,
-        Self::Text, Self::Value,
+    pub(crate) const ALL: [Self; 15] = [
+        Self::Accessible, Self::Action, Self::Application, Self::Collection, Self::Component,
+        Self::Document, Self::EditableText, Self::Hyperlink, Self::Hypertext, Self::Image,
+        Self::Selection, Self::Table, Self::TableCell, Self::Text, Self::Value,
     ];
 
     pub(crate) const fn as_dbus_name(self) -> &'static str {
@@ -516,12 +540,15 @@ impl Interface {
             Self::Accessible => "org.a11y.atspi.Accessible",
             Self::Action => "org.a11y.atspi.Action",
             Self::Application => "org.a11y.atspi.Application",
+            Self::Collection => "org.a11y.atspi.Collection",
             Self::Component => "org.a11y.atspi.Component",
             Self::Document => "org.a11y.atspi.Document",
             Self::EditableText => "org.a11y.atspi.EditableText",
             Self::Hyperlink => "org.a11y.atspi.Hyperlink",
+            Self::Hypertext => "org.a11y.atspi.Hypertext",
             Self::Image => "org.a11y.atspi.Image",
             Self::Selection => "org.a11y.atspi.Selection",
+            Self::Table => "org.a11y.atspi.Table",
             Self::TableCell => "org.a11y.atspi.TableCell",
             Self::Text => "org.a11y.atspi.Text",
             Self::Value => "org.a11y.atspi.Value",

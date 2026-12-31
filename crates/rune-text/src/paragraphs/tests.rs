@@ -21,7 +21,7 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line: false,
         by_paragraph: true,
         dir, language: None,
@@ -150,7 +150,7 @@ fn rich_input<'a>(
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line,
         by_paragraph: true,
         dir, language: None,
@@ -254,7 +254,7 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
         Span::new(starts[160].0, starts[160].1).color(Color::WHITE),
         Span::new(starts[170].1, starts[170].1 + 1).underline(Color::BLACK),
         Span::new(starts[200].0, starts[200].1).bold().size(22.0),
-        Span::new(starts[280].0 + 2, starts[282].1 - 2).italic(),
+        Span::new(starts[280].0 + 2, starts[282].1 - 2).italic().underline(Color::BLACK),
     ];
     let mut ts = mono_text_system();
     let tl = ts.layout_text(&rich_input(&content, &disjoint, style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);
@@ -711,18 +711,17 @@ fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
     };
     let want_before_fill = expected_cost(pl1);
 
-    // Zero-work fill (rows out of reach): shapes 0 new lines, replaces the cache entry.
-    let (noop_filled, noop_moved) = ts
-        .fill_paragraphs(pl1, std::time::Duration::MAX, (-1000.0, -900.0), 0.0)
-        .expect("noop fill returns layout");
-    assert!(!noop_moved);
+    // Zero-work fill (rows out of reach): returns None without replacing the cache entry.
+    let id_before_noop = pl1.id();
+    assert!(ts.fill_paragraphs(pl1, std::time::Duration::MAX, (-1000.0, -900.0), 0.0).is_none());
+    assert_eq!(pl1.id(), id_before_noop);
     let cost_after_noop = ts.paragraphs.get(&cache_key).expect("cached after noop fill").cost;
     assert_eq!(cost_after_layout, want_before_fill, "layout_text cost must match unified shaped-bytes formula");
-    assert_eq!(cost_after_noop, cost_after_layout, "zero-work fill_paragraphs must agree with layout_text cost");
+    assert_eq!(cost_after_noop, cost_after_layout, "zero-work fill_paragraphs must preserve layout_text cost");
 
     // Full fill updates cache cost to match the fully shaped layout.
     let (full_filled, full_moved) = ts
-        .fill_paragraphs(&noop_filled, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .fill_paragraphs(pl1, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
         .expect("full fill");
     assert!(!full_moved);
     assert!(!full_filled.waiting());

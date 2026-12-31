@@ -43,10 +43,10 @@ impl El {
     /// the result (`child.then(ancestor)`). When combined with [`Self::brightness`], brightness
     /// scales first and the colour matrix runs second.
     ///
-    /// Applies on the same zero-layer CPU fast path as [`Self::brightness`] across fills, borders,
-    /// gradients, shadows, text, monochrome icons, vector shapes, outlines, and tinted images
-    /// (both GPU and `cpu_boot` backends); untinted raster images, colour emoji, and native video
-    /// surfaces pass through unchanged.
+    /// Applies on the zero-layer CPU fast path across fills, borders, gradients, shadows, text,
+    /// monochrome icons, vector shapes, outlines, and tinted images; untinted raster images
+    /// (`pixels*` without [`Self::pixels_tint`]) run an isolated colour-filter layer pass on GPU,
+    /// CPU, and web. Colour emoji and native video surfaces pass through unchanged.
     ///
     /// ```
     /// use rune::{ColorMatrix, el, oklch};
@@ -115,5 +115,12 @@ impl El {
     pub fn ignores_invert_colors(mut self, ignore: bool) -> Self {
         self.vis.cold_mut().ignores_invert_colors = Some(ignore);
         self
+    }
+
+    /// The explicit Smart Invert exemption override set by [`El::ignores_invert_colors`], or
+    /// `None` when automatic.
+    #[inline]
+    pub fn ignores_invert_colors_value(&self) -> Option<bool> {
+        self.vis.cold.get().and_then(|c| c.ignores_invert_colors)
     }
 }

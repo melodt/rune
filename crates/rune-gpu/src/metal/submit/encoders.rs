@@ -19,6 +19,11 @@ use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
 use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
+/// Maximum uncompleted command buffers kept in flight ahead of a multi-buffer encoder chunk or
+/// rotated lazy-clear commit, preventing a single large submission from queuing dozens of buffers
+/// onto the shared Metal queue at once and tripping watchdog hangs.
+pub(in super::super) const MAX_IN_FLIGHT_CHUNK_CBS: usize = 4;
+
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
 
@@ -52,7 +57,7 @@ impl Shared {
         let total = BLIT_ENCODERS_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
         let device = self.blit_encoders.fetch_add(1, Ordering::Relaxed) + 1;
         if gpu_log_enabled() {
-            eprintln!("rune: metal blit encoder #{total} ({reason}, device #{device})");
+            rune_core::eprintln_lossy!("rune: metal blit encoder #{total} ({reason}, device #{device})");
         }
     }
 
@@ -84,24 +89,29 @@ impl Shared {
         Some(blit)
     }
 
-    pub(in super::super) fn blit_encoder(
+    #[allow(unsafe_code)]
+    pub(in super::super) unsafe fn blit_encoder(
         &self,
         cb: &MTLCommandBuffer,
         reason: &'static str,
     ) -> Option<Obj<MTLBlitCommandEncoder>> {
-        self.make_blit_encoder(reason, || cb.blit_command_encoder())
+        // SAFETY: Caller guarantees `cb` is uncommitted and has no active encoder.
+        self.make_blit_encoder(reason, || unsafe { cb.blit_command_encoder() })
     }
 
-    pub(in super::super) fn blit_encoder_with_descriptor(
+    #[allow(unsafe_code)]
+    pub(in super::super) unsafe fn blit_encoder_with_descriptor(
         &self,
         cb: &MTLCommandBuffer,
         d: &MTLBlitPassDescriptor,
         reason: &'static str,
     ) -> Option<Obj<MTLBlitCommandEncoder>> {
-        self.make_blit_encoder(reason, || cb.blit_command_encoder_with_descriptor(d))
+        // SAFETY: Caller guarantees `cb` is uncommitted with no active encoder and `d` is valid.
+        self.make_blit_encoder(reason, || unsafe { cb.blit_command_encoder_with_descriptor(d) })
     }
 
-    pub(in super::super) fn clear_encoder(
+    #[allow(unsafe_code)]
+    pub(in super::super) unsafe fn clear_encoder(
         &self,
         cb: &MTLCommandBuffer,
         d: &MTLRenderPassDescriptor,
@@ -109,11 +119,13 @@ impl Shared {
         try_create!(
             self,
             CLEAR_ENCODER,
-            cb.render_command_encoder(d)
+            // SAFETY: Caller guarantees `cb` is uncommitted with no active encoder and `d` is valid.
+            unsafe { cb.render_command_encoder(d) }
         )
     }
 
-    pub(in super::super) fn render_encoder(
+    #[allow(unsafe_code)]
+    pub(in super::super) unsafe fn render_encoder(
         &self,
         cb: &MTLCommandBuffer,
         d: &MTLRenderPassDescriptor,
@@ -121,11 +133,13 @@ impl Shared {
         try_create!(
             self,
             RENDER_ENCODER,
-            cb.render_command_encoder(d)
+            // SAFETY: Caller guarantees `cb` is uncommitted with no active encoder and `d` is valid.
+            unsafe { cb.render_command_encoder(d) }
         )
     }
 
-    pub(in super::super) fn compute_encoder(
+    #[allow(unsafe_code)]
+    pub(in super::super) unsafe fn compute_encoder(
         &self,
         cb: &MTLCommandBuffer,
         d: &MTLComputePassDescriptor,
@@ -133,17 +147,75 @@ impl Shared {
         try_create!(
             self,
             COMPUTE_ENCODER,
-            cb.compute_command_encoder_with_descriptor(d)
+            // SAFETY: Caller guarantees `cb` is uncommitted with no active encoder and `d` is valid.
+            unsafe { cb.compute_command_encoder_with_descriptor(d) }
         )
+    }
+
+    /// Waits on the oldest uncompleted command buffer in `st.retire` while at least
+    /// `MAX_IN_FLIGHT_CHUNK_CBS` remain uncompleted, without popping `st.retire` or dispatching
+    /// callbacks.
+    ///
+    /// Returns without waiting when any uncompleted entry carries `has_external_wait`, because its
+    /// signaler may live on another queue, device, API, or later on this thread. Safe to call while
+    /// holding `Shared::state`: command buffers here register no Metal completion handlers that
+    /// acquire `Shared::state`, the shared `MTLCommandQueue` runs committed buffers in FIFO order,
+    /// and every `MTLEvent` wait goes through `MetalEncoder::wait_for_event` (setting
+    /// `has_external_wait`).
+    pub(in super::super) fn pace_chunk_commits(&self, st: &State) {
+        if st.retire.len() < MAX_IN_FLIGHT_CHUNK_CBS
+            || st
+                .retire
+                .iter()
+                .any(|p| p.has_external_wait && !completed(&p.cb))
+        {
+            return;
+        }
+        loop {
+            let mut in_flight = 0usize;
+            let mut oldest: Option<&MTLCommandBuffer> = None;
+            for p in &st.retire {
+                if !completed(&p.cb) {
+                    if oldest.is_none() {
+                        oldest = Some(&p.cb);
+                    }
+                    in_flight += 1;
+                    if in_flight >= MAX_IN_FLIGHT_CHUNK_CBS {
+                        break;
+                    }
+                }
+            }
+            if in_flight < MAX_IN_FLIGHT_CHUNK_CBS {
+                break;
+            }
+            let Some(cb) = oldest else {
+                break;
+            };
+            #[allow(unsafe_code)]
+            // SAFETY: Every command buffer in `st.retire` was already committed by `commit_pending`.
+            unsafe {
+                cb.wait_until_completed();
+            }
+            if !completed(cb) {
+                break;
+            }
+        }
     }
 
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
     /// resources until Metal marks `cb` completed.
+    #[allow(unsafe_code)]
     pub(in super::super) fn commit_pending(&self, st: &mut State, mut pending: Pending) {
         pending.keep.stamp_submit_with_pool(pending.value, Some(&self.pool));
-        pending.cb.encode_signal_event(&self.event, pending.value);
-        pending.cb.commit();
+        // SAFETY: `pending.cb` is uncommitted with all encoders already ended, and `self.event`
+        // belongs to the same Metal device.
+        unsafe {
+            pending.cb.encode_signal_event(&self.event, pending.value);
+            pending.cb.commit();
+        }
+        let value = pending.value;
         st.retire.push_back(pending);
+        self.trim.record_submit(value);
     }
 
     /// Assigns the next signal value and commits a standalone command buffer with no drawable or
@@ -202,12 +274,15 @@ impl Shared {
         self.commit_standalone(st, cb, keep);
     }
 
+    #[allow(unsafe_code)]
     pub(in super::super) fn commit_uploads(&self, st: &mut State) {
         let Some(Uploads { blit, cb, keep }) = st.uploads.take() else {
             return;
         };
-        blit.end_encoding();
+        // SAFETY: `Uploads` exclusively owns this active blit encoder and ends it once before commit.
+        unsafe { blit.end_encoding() };
         self.commit_standalone(st, cb, keep);
+        self.trim.seal_upload_submit(st.last);
     }
 
     /// Commits any held frame buffer, queued lazy clears, and staged uploads in submission order.
@@ -305,7 +380,11 @@ impl Shared {
                 if !blocked_on_external {
                     for p in &st.retire {
                         if p.value <= target && !completed(&p.cb) {
-                            p.cb.wait_until_completed();
+                            #[allow(unsafe_code)]
+                            // SAFETY: Every command buffer in `st.retire` was already committed.
+                            unsafe {
+                                p.cb.wait_until_completed();
+                            }
                         }
                     }
                 }
@@ -420,6 +499,7 @@ impl Shared {
                 // Preserve FIFO submission and shared-event ordering: any held frame buffer owns
                 // the last assigned serial and must commit before the rotated clears buffer.
                 self.flush_held(&mut st);
+                self.pace_chunk_commits(&st);
                 self.commit_clears(&mut st);
                 touched_current_cb = false;
                 if !alloc_clears(&mut st) {
@@ -464,7 +544,9 @@ impl Shared {
                 self.fail_locked(st, "Metal could not create a command buffer");
                 return;
             };
-            let Some(blit) = self.blit_encoder(&cb, reason) else {
+            #[allow(unsafe_code)]
+            // SAFETY: `cb` was just created above and has no active encoder.
+            let Some(blit) = (unsafe { self.blit_encoder(&cb, reason) }) else {
                 drop(cb);
                 self.fail_locked(st, "Metal could not create a blit encoder");
                 return;

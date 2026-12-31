@@ -472,27 +472,38 @@ fn same_field_pointer_press_resets_pending_dead_key_without_focus_move() {
 #[test]
 fn linux_hosts_reset_dead_keys_and_xkb_compose_on_pointer_press() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let win_mod = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs"))
+    let win_mod = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/events/window/mod.rs"))
         .expect("read window/mod.rs");
     assert!(
         win_mod.contains("reset_dead_keys_on_pointer_press"),
         "main winit window host must call reset_dead_keys_on_pointer_press on mouse press",
     );
-    let any_host = std::fs::read_to_string(manifest.join("src/overlay/any_host.rs"))
+    let any_host = std::fs::read_to_string(manifest.join("../rune-host/src/overlay/any_host.rs"))
         .expect("read overlay/any_host.rs");
     assert!(
         any_host.contains("reset_dead_keys_on_pointer_press"),
         "winit overlay host must call reset_dead_keys_on_pointer_press on mouse press",
     );
-    let devices = std::fs::read_to_string(manifest.join("src/platform/layer_shell/devices.rs"))
-        .expect("read layer_shell/devices.rs");
-    let button_arm = devices
+    let dispatch = std::fs::read_to_string(manifest.join("../rune-host/src/platform/layer_shell/seat/dispatch.rs"))
+        .expect("read layer_shell/seat/dispatch.rs");
+    let wl_button_arm = dispatch
         .split("wl_pointer::Event::Button")
         .nth(1)
         .and_then(|s| s.split("wl_pointer::Event::Axis").next())
         .expect("wl_pointer::Event::Button arm");
     assert!(
-        button_arm.contains("state.reset_compose()"),
+        wl_button_arm.contains("RoutedSeatEvent::PointerButton"),
+        "Wayland layer-shell seat dispatch must forward pointer button events",
+    );
+    let devices = std::fs::read_to_string(manifest.join("../rune-host/src/platform/layer_shell/devices.rs"))
+        .expect("read layer_shell/devices.rs");
+    let button_arm = devices
+        .split("RoutedSeatEvent::PointerButton")
+        .nth(1)
+        .and_then(|s| s.split("RoutedSeatEvent::PointerAxis").next())
+        .expect("RoutedSeatEvent::PointerButton arm");
+    assert!(
+        button_arm.contains("self.reset_compose()"),
         "Wayland layer-shell pointer button press must reset XKB compose state",
     );
 }

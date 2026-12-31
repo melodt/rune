@@ -18,9 +18,10 @@ use super::*;
         press_focus,
         autofocus,
         landmark_entry,
-        tab_always,
+        tab_always, claims_menu_keys,
         order,
         group,
+        group_opt_out,
         group_axis,
         group_wrap,
         on_group_move,
@@ -56,6 +57,7 @@ use super::*;
         key,
         key_preview,
         caret_browsing,
+        caret_on_pointer_focus,
         caret_row_stops,
     } = &**b;
     a.physical.is_some() == physical.is_some()
@@ -66,9 +68,10 @@ use super::*;
         && a.press_focus == *press_focus
         && a.autofocus == *autofocus
         && a.landmark_entry == *landmark_entry
-        && a.tab_always == *tab_always
+        && a.tab_always == *tab_always && a.claims_menu_keys == *claims_menu_keys
         && a.order == *order
         && a.group == *group
+        && a.group_opt_out == *group_opt_out
         && a.group_axis == *group_axis
         && a.group_wrap == *group_wrap
         && a.on_group_move.is_some() == on_group_move.is_some()
@@ -104,6 +107,7 @@ use super::*;
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_on_pointer_focus == *caret_on_pointer_focus
         && a.caret_row_stops == *caret_row_stops
 }
 
@@ -114,15 +118,23 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
             let crate::el::ModalSpec {
                 dismiss,
                 outside,
+                escape,
                 wheel_outside,
+                wheel_through,
+                primary_repost,
                 secondary_repost,
                 scope,
+                accessories,
             } = y;
             x.dismiss.is_some() == dismiss.is_some()
                 && x.outside == *outside
+                && x.escape == *escape
                 && x.wheel_outside == *wheel_outside
+                && x.wheel_through == *wheel_through
+                && x.primary_repost == *primary_repost
                 && x.secondary_repost == *secondary_repost
                 && x.scope == *scope
+                && x.accessories == *accessories
         }
         _ => false,
     }
@@ -166,6 +178,8 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 on_drop,
                 on_drop_handles,
                 on_drop_text,
+                on_drop_offer,
+                preview_uri_list_bytes,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -180,6 +194,8 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
             x.on_drop.is_some() == on_drop.is_some()
                 && x.on_drop_handles.is_some() == on_drop_handles.is_some()
                 && x.on_drop_text.is_some() == on_drop_text.is_some()
+                && x.on_drop_offer.is_some() == on_drop_offer.is_some()
+                && x.preview_uri_list_bytes == *preview_uri_list_bytes
                 && x.accepts.is_some() == accepts.is_some()
                 && x.accepts_drag.is_some() == accepts_drag.is_some()
                 && x.feedback.is_some() == feedback.is_some()
@@ -309,6 +325,7 @@ fn same_handlers_mid(a: &crate::el::HandlersMid, b: &crate::el::HandlersMid) -> 
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
         on_a11y_action,
+        on_a11y_text_action,
         custom_a11y_actions,
         on_magic_tap,
         on_paste,
@@ -324,6 +341,9 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         menu_shortcut_fallback,
         modified_presses,
         on_any_press,
+        on_press_within,
+        on_layout_bounds,
+        keeps_press_from_within,
         secondary_repost,
         pointer_lock,
         gestures,
@@ -331,9 +351,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         drag_out,
         drag_threshold,
         click_slop,
+        hit_slop,
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
+        claims_drag_axis_ratio,
         edge_drags,
         long_press,
         system_context_menu,
@@ -360,8 +382,12 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
+        on_scroll_offset_tx,
+        on_scroll_end,
+        on_scroll_end_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -371,6 +397,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             sites: _,
     } = b;
     a.on_a11y_action.is_some() == on_a11y_action.is_some()
+        && a.on_a11y_text_action.is_some() == on_a11y_text_action.is_some()
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
             (Some(xa), Some(xb)) => {
@@ -402,6 +429,9 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && a.on_any_press.is_some() == on_any_press.is_some()
+        && a.on_press_within.is_some() == on_press_within.is_some()
+        && a.on_layout_bounds.is_some() == on_layout_bounds.is_some()
+        && a.keeps_press_from_within == *keeps_press_from_within
         && a.secondary_repost == *secondary_repost
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && same_gestures(&a.gestures, gestures)
@@ -409,9 +439,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.drag_out.is_some() == drag_out.is_some()
         && opt_f32_bits(a.drag_threshold, *drag_threshold)
         && opt_f32_bits(a.click_slop, *click_slop)
+        && a.hit_slop.map(f32::to_bits) == hit_slop.map(f32::to_bits)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
+        && opt_f32_bits(a.claims_drag_axis_ratio, *claims_drag_axis_ratio)
         && match (&a.edge_drags, edge_drags) {
             (None, None) => true,
             (Some(ea), Some(eb)) => ea.0.iter().zip(eb.0.iter()).all(|(x, y)| {
@@ -468,12 +500,20 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
         }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
         && match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
         }
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
+        && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
+        && a.on_scroll_end.is_some() == on_scroll_end.is_some()
+        && a.on_scroll_end_tx.is_some() == on_scroll_end_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
         && a.virtual_document_copy.as_ref().map(|v| v.revision)

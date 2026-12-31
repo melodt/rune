@@ -2,33 +2,9 @@
 
 use super::{A11yAct, A11yTreeSlot, QueuedActionFence, SemanticHost, SemanticRevision, SemanticView};
 use crate::a11y::Announcement;
-use crate::a11y::tree::A11yTree;
 use crate::edit::{EditOutcome, TextEdit};
 use crate::el::{PointerEvent, Tx};
-use crate::runtime::{AppDriver, HostState, Node};
-
-impl HostState {
-    #[inline]
-    #[doc(hidden)]
-    pub fn a11y(&self) -> Option<&A11yTree> {
-        self.a11y_slot().and_then(|slot| slot.as_any().downcast_ref::<A11yTree>())
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn a11y_mut(&mut self) -> Option<&mut A11yTree> {
-        self.a11y_slot_mut().and_then(|slot| slot.as_any_mut().downcast_mut::<A11yTree>())
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn a11y_or_insert(&mut self) -> &mut A11yTree {
-        self.a11y_slot_or_insert_with(|| Box::<A11yTree>::default() as Box<dyn A11yTreeSlot>)
-            .as_any_mut()
-            .downcast_mut::<A11yTree>()
-            .expect("HostState::a11y slot must hold A11yTree")
-    }
-}
+use crate::runtime::AppDriver;
 
 impl<'a> SemanticHost<'a> {
     #[inline(always)]
@@ -37,18 +13,21 @@ impl<'a> SemanticHost<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn a11y(&self) -> Option<&A11yTree> {
-        self.core.host.a11y()
+    #[doc(hidden)] pub fn a11y_slot(&self) -> Option<&dyn A11yTreeSlot> {
+        self.core.host.a11y_slot()
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn a11y_mut(&mut self) -> Option<&mut A11yTree> {
-        self.core.host.a11y_mut()
+    #[doc(hidden)] pub fn a11y_slot_mut(&mut self) -> Option<&mut dyn A11yTreeSlot> {
+        self.core.host.a11y_slot_mut()
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn a11y_or_insert(&mut self) -> &mut A11yTree {
-        self.core.host.a11y_or_insert()
+    #[doc(hidden)] pub fn a11y_slot_or_insert_with(
+        &mut self,
+        make: impl FnOnce() -> Box<dyn A11yTreeSlot>,
+    ) -> &mut dyn A11yTreeSlot {
+        self.core.host.a11y_slot_or_insert_with(make)
     }
 
     #[inline(always)]
@@ -59,39 +38,12 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn materialize_eager_scroll_culls(&mut self) {
         self.core.materialize_all_eager_scroll_culls();
+        self.core.ensure_all_released_text_layouts();
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn next_semantic_revision(&mut self) -> SemanticRevision {
         self.core.host.next_a11y_revision()
-    }
-
-    /// Split-borrows immutable node/paint slices alongside `&mut A11yTree` for stamp computation
-    /// without `mem::take` or allocation.
-    #[inline(always)]
-    #[doc(hidden)] pub fn with_stamp_slices<R>(
-        &mut self,
-        f: impl FnOnce(
-            &[Node],
-            &[[f32; 4]],
-            &[f32],
-            &[crate::runtime::memo_reuse::A11yReusedSpan],
-            &mut A11yTree,
-        ) -> R,
-    ) -> Option<R> {
-        let tree = self.core.host.a11y_mut()?;
-        let reused = self
-            .core
-            .commit
-            .a11y_reused
-            .spans_for(tree.prev_walk_nodes_gen(), self.core.tree.nodes_gen());
-        Some(f(
-            &self.core.tree.nodes,
-            &self.core.paint.drawn,
-            &self.core.paint.drawn_scale,
-            reused,
-            tree,
-        ))
     }
 
     #[inline(always)]
@@ -117,6 +69,11 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn clear_a11y_commit_why(&mut self) {
         self.core.commit.clear_a11y_commit_why();
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_dirty_range_nodes(&mut self) {
+        self.core.frame.live.clear_dirty_ranges();
     }
 
     #[inline(always)]
@@ -149,6 +106,7 @@ impl<'a> SemanticHost<'a> {
         self.core
             .set_differentiate_without_color(crate::runtime::host_hooks::differentiate_without_color());
         self.core.set_invert_colors(crate::runtime::host_hooks::invert_colors());
+        self.core.set_natural_scrolling(crate::runtime::host_hooks::natural_scrolling());
         !was_dirty && self.core.commit.dirty
     }
 
@@ -159,6 +117,7 @@ impl<'a> SemanticHost<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn queue_a11y_press(&mut self, path: String, fence: QueuedActionFence) {
+        self.core.queue_press_finish_ime();
         self.core.queue_a11y_press_fenced(path, fence);
     }
 
@@ -174,6 +133,7 @@ impl<'a> SemanticHost<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn queue_a11y_link(&mut self, path: String, link: usize, fence: QueuedActionFence) {
+        self.core.queue_press_finish_ime();
         self.core.queue_a11y_link_fenced(path, link, fence);
     }
 
@@ -247,6 +207,15 @@ impl<'a> SemanticHost<'a> {
         tx: &mut Tx,
     ) -> bool {
         self.core.with_focused(app, cause, f, tx)
+    }
+
+    #[doc(hidden)] pub fn copy_or_cut_focused(
+        &mut self,
+        app: &mut dyn AppDriver,
+        cut: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        self.core.copy_or_cut_focused(app, cut, tx)
     }
 
     #[inline(always)]

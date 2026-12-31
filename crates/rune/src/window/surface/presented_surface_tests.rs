@@ -449,20 +449,19 @@ fn presented_rejects_same_instances_with_new_swap_alpha_corners_pixels_shader_fa
 #[test]
 fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture_marks_and_passive_rev()
  {
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
     use std::cell::Cell;
     use std::rc::Rc;
 
     struct St {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         surface: Option<NativeSurface>,
         native_view: Option<crate::NativeView>,
         material: bool,
         shader: bool,
         mask: bool,
         motion_blur: bool,
-        retained: bool,
         mark: u32,
         passive_rev: Option<Rc<Cell<u64>>>,
     }
@@ -479,7 +478,7 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
                     .mark(s.mark)
                     .on_press(|_: &mut St| {}),
             );
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         if let Some(surf) = &s.surface {
             root = root.child(
                 el().key("surf")
@@ -521,14 +520,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
                     .motion_blur(crate::MotionBlur::shutter(6.0, 0.0)),
             );
         }
-        if s.retained {
-            root = root.child(
-                el().key("ret")
-                    .size(40.0, 40.0)
-                    .fill(Color::WHITE)
-                    .retained_layer(crate::RetainedLayerSpec::new(crate::RetainedLayerId(1))),
-            );
-        }
         if let Some(rev) = &s.passive_rev {
             let rev_c = Rc::clone(rev);
             root = root.child(el().key("pas").size(40.0, 20.0).shape_with_rev(
@@ -551,14 +542,13 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
     };
 
     let base = || St {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         surface: None,
         native_view: None,
         material: false,
         shader: false,
         mask: false,
         motion_blur: false,
-        retained: false,
         mark: 0,
         passive_rev: None,
     };
@@ -601,7 +591,7 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
     assert!(!resting_app_runtime_eligible(clean.core()));
 
     // Push-driven non-video NativeSurface stays eligible; pull-driven video surface fails closed.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     {
         let surf = NativeSurface::new();
         surf.push_bytes(synthetic(8, 8, 1), 1).unwrap();
@@ -619,20 +609,23 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
             "push-driven non-video NativeSurface must stay resting_app_runtime_eligible"
         );
 
-        let player = crate::Player::file("missing.mp4");
-        assert!(
-            !resting_app_runtime_eligible(
-                make(
-                    St {
-                        surface: Some(player.surface().clone()),
-                        ..base()
-                    },
-                    false
-                )
-                .core()
-            ),
-            "pull-driven video NativeSurface must fail closed"
-        );
+        #[cfg(feature = "media")]
+        {
+            let player = crate::Player::file("missing.mp4");
+            assert!(
+                !resting_app_runtime_eligible(
+                    make(
+                        St {
+                            surface: Some(player.surface().clone()),
+                            ..base()
+                        },
+                        false
+                    )
+                    .core()
+                ),
+                "pull-driven video NativeSurface must fail closed"
+            );
+        }
     }
     assert!(!resting_app_runtime_eligible(
         make(
@@ -684,16 +677,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         )
         .core()
     ));
-    assert!(!resting_app_runtime_eligible(
-        make(
-            St {
-                retained: true,
-                ..base()
-            },
-            false
-        )
-        .core()
-    ));
     assert!(
         !resting_app_runtime_eligible(make(St { mark: 3, ..base() }, true).core()),
         "compositor mark must fail closed"
@@ -739,7 +722,7 @@ fn active_desktop_backend_records_moving_presentations() {
     ));
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-surface"))]
 #[test]
 fn presented_surface_revision_bump_never_reports_unchanged_after_idle_build_skip() {
     use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
@@ -807,7 +790,7 @@ fn presented_surface_revision_bump_never_reports_unchanged_after_idle_build_skip
     );
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-surface"))]
 #[test]
 fn presented_settle_invalidates_when_surface_frame_pushed_between_latch_and_settle() {
     use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
@@ -909,4 +892,32 @@ fn presented_settle_invalidates_when_surface_frame_pushed_between_latch_and_sett
             .unwrap()
             .unchanged_surface(rt.core(), &cfg, ps, false, None)
     );
+
+    // TOCTOU race: pre-settle check passes (still frame B), then frame C lands before
+    // `settle_with_policy` reads the live surface stamp. Re-checking after recording must detect
+    // frame C and invalidate the snapshot so the wake does not skip it as unchanged.
+    Presented::capture_surface_revisions(rt.core(), &mut pre_revs);
+    let adv_before = Presented::surface_revisions_advanced(rt.core(), &pre_revs);
+    assert!(!adv_before);
+    surf.push_bytes(synthetic(8, 8, 13), 3).unwrap();
+    let mut idle_race = Presented::settle_with_policy(
+        &mut presented,
+        rt.core(),
+        &cfg,
+        ps,
+        adv_before,
+        None,
+        !adv_before,
+        false,
+        true,
+    );
+    if !adv_before && Presented::surface_revisions_advanced(rt.core(), &pre_revs) {
+        Presented::invalidate(&mut presented);
+        idle_race = false;
+    }
+    assert!(!idle_race);
+    assert!(!Presented::is_valid(&presented) && !Presented::has_shown(&presented));
+    let p = presented.as_ref().unwrap();
+    assert!(!p.unchanged_surface(rt.core(), &cfg, ps, false, None));
+    assert!(!p.unchanged_tick_surface(rt.core(), &cfg, ps));
 }

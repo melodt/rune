@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
-    DeviceId, ElementState, Ime as WIme, Modifiers, MouseButton, MouseScrollDelta, Touch,
+    DeviceId, ElementState, Ime as WIme, Modifiers, MouseButton, MouseScrollDelta,
+    MouseScrollSource, Touch,
     TouchPhase as WTouchPhase, WindowEvent as WEvent,
 };
 use winit::keyboard::ModifiersState;
@@ -27,17 +28,17 @@ fn dummy_device() -> DeviceId {
 }
 
 fn sample_key_event(code: PhysicalKeyCode, pressed: bool, repeat: bool) -> WindowEvent {
-    WindowEvent::Key(RawKeyEvent {
-        physical_key: PhysicalKey::Code(code),
-        logical_key: LogicalKey::Character("a".to_owned()),
-        key_without_modifiers: Some(LogicalKey::Character("a".to_owned())),
-        location: KeyLocation::Standard,
+    WindowEvent::Key(RawKeyEvent::from_parts(
+        PhysicalKey::Code(code),
+        LogicalKey::Character("a".to_owned()),
+        Some(LogicalKey::Character("a".to_owned())),
+        KeyLocation::Standard,
         pressed,
         repeat,
-        text: pressed.then(|| "a".to_owned()),
-        mods: Mods { ctrl: true, ..Mods::default() },
-        consumed_mods: Mods::default(),
-    })
+        pressed.then(|| "a".to_owned()),
+        Mods { ctrl: true, ..Mods::default() },
+        Mods::default(),
+    ))
 }
 
 #[test]
@@ -90,6 +91,7 @@ fn consumable_vs_lifecycle_event_classification() {
         WindowEvent::Resized { width: 1280, height: 720 },
         WindowEvent::Moved { x: 100, y: 200 },
         WindowEvent::ScaleFactorChanged { scale_factor: 2.0 },
+        WindowEvent::ScreenChanged,
         WindowEvent::Occluded(true),
         WindowEvent::CloseRequested,
     ];
@@ -110,7 +112,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
     let expected_mods = crate::window::map_mods(mods);
 
     let moved = from_winit(
-        &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(240.0, 120.0) },
+        &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(240.0, 120.0), time: None },
         mods,
         2.0,
         None,
@@ -130,7 +132,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
     for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
         assert_eq!(sanitize_scale(bad), 1.0);
         let ev = from_winit(
-            &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(42.0, 18.0) },
+            &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(42.0, 18.0), time: None },
             ModifiersState::empty(),
             bad,
             None,
@@ -158,7 +160,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
     ];
     for (w_btn, r_btn, state, pressed) in buttons {
         let ev = from_winit(
-            &WEvent::MouseInput { device_id, state, button: w_btn },
+            &WEvent::MouseInput { device_id, state, button: w_btn, time: None },
             mods,
             2.0,
             Some((120.0, 60.0)),
@@ -180,6 +182,12 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
             device_id,
             delta: MouseScrollDelta::LineDelta(-2.5, 3.0),
             phase: WTouchPhase::Moved,
+            source: MouseScrollSource::Unknown,
+            inverted: None,
+            momentum: None,
+            may_begin: None,
+            momentum_follows: None,
+            time: None,
         },
         mods,
         2.0,
@@ -199,6 +207,12 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
             device_id,
             delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(30.0, -50.0)),
             phase: WTouchPhase::Started,
+            source: MouseScrollSource::Unknown,
+            inverted: None,
+            momentum: None,
+            may_begin: None,
+            momentum_follows: None,
+            time: None,
         },
         ModifiersState::empty(),
         2.0,
@@ -291,6 +305,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
         from_winit(&WEvent::Moved(PhysicalPosition::new(-10, 50)), mods, 1.0, None),
         Some(WindowEvent::Moved { x: -10, y: 50 })
     );
+    assert_eq!(from_winit(&WEvent::ScreenChanged, mods, 1.0, None), Some(WindowEvent::ScreenChanged));
     assert_eq!(from_winit(&WEvent::Occluded(true), mods, 1.0, None), Some(WindowEvent::Occluded(true)));
     assert_eq!(from_winit(&WEvent::CloseRequested, mods, 1.0, None), Some(WindowEvent::CloseRequested));
 

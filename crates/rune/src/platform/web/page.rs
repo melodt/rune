@@ -8,11 +8,14 @@ use std::cell::RefCell;
 type Quitting = Box<dyn Fn() -> bool>;
 type Start = Box<dyn FnOnce() -> Result<(), String>>;
 type AttachIsland = Box<dyn FnMut(super::islands::PendingIsland) -> Result<(), String>>;
-type CanAttachInline = Box<dyn Fn(Option<&str>, bool, bool) -> Result<bool, String>>;
+type CanAttachInline =
+    Box<dyn Fn(Option<&str>, &str, Option<&web_sys::HtmlCanvasElement>, bool, bool) -> Result<bool, String>>;
+type HasCanvasConflict = Box<dyn Fn(Option<&str>, &web_sys::HtmlCanvasElement) -> bool>;
 
 struct ActiveHost {
     attach: AttachIsland,
     can_attach_inline: CanAttachInline,
+    has_canvas_conflict: HasCanvasConflict,
 }
 
 #[derive(Default)]
@@ -55,21 +58,41 @@ pub(super) fn occupy(quitting: Quitting, router: Option<Box<dyn Fn(&str) -> bool
 
 /// Registers the active `Browser` host so dynamic `mount_island` calls and sibling inline
 /// `App::canvas_id` runs attach directly onto the shared page event loop.
-pub(super) fn set_host(attach: AttachIsland, can_attach_inline: CanAttachInline) {
+pub(super) fn set_host(
+    attach: AttachIsland,
+    can_attach_inline: CanAttachInline,
+    has_canvas_conflict: HasCanvasConflict,
+) {
     PAGE.with_borrow_mut(|page| {
-        page.host = Some(ActiveHost { attach, can_attach_inline });
+        page.host = Some(ActiveHost { attach, can_attach_inline, has_canvas_conflict });
     });
+}
+
+/// Returns `true` if a live, non-quitting page host already owns or queued `registry_key` or `canvas`.
+pub(super) fn has_canvas_conflict(registry_key: Option<&str>, canvas: &web_sys::HtmlCanvasElement) -> bool {
+    PAGE.with_borrow(|page| {
+        if page.live.as_ref().is_none_or(|quitting| quitting()) {
+            return false;
+        }
+        page.host.as_ref().is_some_and(|host| (host.has_canvas_conflict)(registry_key, canvas))
+    })
 }
 
 /// Checks whether an incoming `App::try_run()` can attach as an inline island on the currently
 /// running non-quitting page host.
-pub(super) fn can_attach_inline(canvas_id: Option<&str>, embedded: bool, document: bool) -> Result<bool, String> {
+pub(super) fn can_attach_inline(
+    registry_key: Option<&str>,
+    display_id: &str,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+    embedded: bool,
+    document: bool,
+) -> Result<bool, String> {
     PAGE.with_borrow(|page| {
         if page.live.as_ref().is_none_or(|quitting| quitting()) {
             return Ok(false);
         }
         match page.host.as_ref() {
-            Some(host) => (host.can_attach_inline)(canvas_id, embedded, document),
+            Some(host) => (host.can_attach_inline)(registry_key, display_id, canvas, embedded, document),
             None => Ok(false),
         }
     })
@@ -167,7 +190,7 @@ pub(super) fn wake_app() {
 /// Registers a live web host's (primary app or sibling island) URL sync hook so programmatic
 /// `rune::web::push_url` / `rune::web::replace_url` calls synchronize every mounted view.
 pub(super) fn register_url_sync(
-    sync: impl Fn(&str) -> crate::platform::web_history::UrlSyncOutcome + 'static,
+    sync: impl Fn(&str, bool) -> crate::platform::web_history::UrlSyncOutcome + 'static,
 ) -> u64 {
     URL_SYNC.with_borrow_mut(|hub| hub.register(sync))
 }
@@ -189,11 +212,30 @@ pub(super) fn sync_url(href: &str) {
     }
 }
 
-/// Latches `href` for deferred synchronization when a location event arrived while a host's
-/// `Running` cell was already borrowed.
+/// Latches `href` for deferred synchronization when a non-`popstate` location event arrived while
+/// a host's `Running` cell was already borrowed.
 pub(super) fn defer_url_sync(href: &str) {
     let deferred = URL_SYNC.with(|hub| {
         crate::platform::web_history::UrlSyncHub::defer_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Delivers an arriving `popstate` `href` immediately via `deliver` only when `sync_id` has no
+/// queued deferred `popstate` events and `deliver` returns `true`; otherwise appends `href` behind
+/// `sync_id`'s pending queue in FIFO order (without double-firing unborrowed sibling hosts) and
+/// schedules a flush wake.
+pub(super) fn deliver_or_defer_popstate(
+    sync_id: u64,
+    href: &str,
+    deliver: impl FnOnce() -> bool,
+) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::deliver_or_defer_popstate_cell(
+            hub, sync_id, href, deliver,
+        )
     });
     if deferred {
         wake_url_sync();
@@ -323,7 +365,15 @@ pub(super) struct Borrowed {
 }
 
 /// The attributes Rune and winit set on a canvas.
-const CANVAS_ATTRIBUTES: [&str; 6] = ["tabindex", "alt", "width", "height", "data-rune-canvas", "data-rune-cpu"];
+const CANVAS_ATTRIBUTES: [&str; 7] = [
+    "tabindex",
+    "alt",
+    "width",
+    "height",
+    "data-rune-canvas",
+    "data-rune-cpu",
+    "data-rune-fallback-height",
+];
 
 impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.
@@ -372,6 +422,7 @@ impl Borrowed {
     /// fallback styles are never clobbered when the event loop exits.
     pub(super) fn give_back_styles(&mut self) {
         if let Some((canvas, css)) = self.canvas_style.take() {
+            super::platform::clear_inline_canvas_style(&canvas);
             canvas.style().set_css_text(&css);
         }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
@@ -393,11 +444,105 @@ impl Borrowed {
     }
 
     pub(super) fn give_back(mut self) {
+        if let Some((canvas, _)) = &self.canvas_attrs {
+            super::platform::clear_inline_canvas_style(canvas);
+        }
         self.give_back_styles();
         if let Some((canvas, attributes)) = self.canvas_attrs.take() {
             for (name, value) in CANVAS_ATTRIBUTES.into_iter().zip(attributes) {
                 match value { Some(value) => canvas.set_attribute(name, &value).ok(), None => canvas.remove_attribute(name).ok() };
             }
         }
+    }
+}
+
+impl super::Running {
+    /// Checks whether an incoming `WindowEvent::Occluded(true)` on a live `App::web_document`
+    /// canvas only reflects a stale `translate3d` band after a same-frame scroll jump (for example
+    /// `history.back()` followed by `window.scrollTo` before the queued `scroll` event runs).
+    ///
+    /// When the document is still visible and the canvas sits wholly outside its own window's
+    /// viewport, applies the live `window.scrollY`. Returns `true` when the band now needs to move
+    /// so the caller keeps the surface and caches live and requests a catch-up redraw instead of
+    /// entering `Occluded(true)`.
+    pub(super) fn defer_document_band_occlusion(&mut self, window: &rune_window::window::Window) -> bool {
+        use rune_window::platform::web::WindowExtWebSys as _;
+        use super::web_math::document_band::{
+            DocumentOcclusionInput, should_defer_document_occlusion, should_probe_document_scroll,
+        };
+        if !self.document
+            || !self.presented
+            || self.suspended
+            || self.raf_wake.is_occluded()
+            || matches!(self.draw, super::gpu::Draw::TerminalFailed)
+        {
+            return false;
+        }
+        // `rune-window` installs its `visibilitychange` listener before `platform.js`, so consult
+        // the live `Document::hidden` flag alongside the cached visibility bit.
+        let doc_hidden = self.is_doc_hidden() || self.owner_document().is_some_and(|d| d.hidden());
+        let Some(canvas) = window.html_canvas() else { return false };
+        let Some(win) = self.owner_window() else { return false };
+        let Some(view_h) = win.inner_height().ok().and_then(|v| v.as_f64()) else { return false };
+        let rect = canvas.get_bounding_client_rect();
+        let rect_top = rect.y();
+        let rect_bottom = rect_top + rect.height();
+        if !should_probe_document_scroll(DocumentOcclusionInput {
+            document: self.document,
+            presented: self.presented,
+            doc_hidden,
+            suspended: self.suspended,
+            already_occluded: self.raf_wake.is_occluded(),
+            rect_top,
+            rect_bottom,
+            view_h,
+        }) {
+            return false;
+        }
+        let scroll_moved = win
+            .scroll_y()
+            .ok()
+            .filter(|y| y.is_finite())
+            .is_some_and(|y| self.apply_scroll(y as f32, window));
+        let target_band = self.app.rt().page_offset();
+        if !should_defer_document_occlusion(scroll_moved, self.band, target_band) {
+            return false;
+        }
+        self.frame_touch.mark_full();
+        true
+    }
+
+    /// Moves an already-occluded live `App::web_document` canvas to its current `page_offset()`
+    /// without waiting for a frame, so `IntersectionObserver` can report it back in view once
+    /// visible. Returns `true` if the DOM band moved and the reveal redraw was marked dirty.
+    pub(super) fn sync_occluded_document_band(&mut self, window: &rune_window::window::Window) -> bool {
+        let target_band = self.app.rt().page_offset();
+        if !super::web_math::document_band::should_sync_occluded_band(
+            self.document,
+            self.presented,
+            self.raf_wake.is_occluded(),
+            self.band,
+            target_band,
+        ) {
+            return false;
+        }
+        self.sync_band(window);
+        self.frame_touch.mark_full();
+        self.last_presented = None;
+        self.note_covered_dirty();
+        true
+    }
+
+    /// Samples live `window.scrollY` when a hidden `App::web_document` tab becomes visible while
+    /// still marked occluded, repositioning the canvas if a scroll jump happened before its
+    /// `scroll` event was delivered.
+    pub(super) fn sync_occluded_document_scroll(&mut self, window: &rune_window::window::Window) {
+        if !self.document || !self.presented || !self.raf_wake.is_occluded() {
+            return;
+        }
+        if let Some(y) = self.owner_window().and_then(|w| w.scroll_y().ok()).filter(|y| y.is_finite()) {
+            let _ = self.apply_scroll(y as f32, window);
+        }
+        let _ = self.sync_occluded_document_band(window);
     }
 }

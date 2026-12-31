@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 28-crate development build
-# (`rune-ui`, twenty-one `rune-ui-*` internal crates, and six
+# Stage, package, verify, and (optionally) publish Rune's 74-crate development build
+# (`rune-ui`, 65 `rune-ui-*` internal crates, and 8
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,9 +18,9 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 28-crate publish closure (rune-ui, twenty-one rune-ui-*
-internal crates, and six public rune-ui-*
-companion crates), scans for public-repo hygiene and secrets, packages all 28
+staged manifests for the 74-crate publish closure (rune-ui, 65 rune-ui-*
+internal crates, and 8 public rune-ui-*
+companion crates), scans for public-repo hygiene and secrets, packages all 74
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -158,16 +158,19 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 60-crate publish closure (core + public companion crates) in topological publish order:
+# 74-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-wgsl|rune-wgsl|rune-ui-wgsl|rune_ui_wgsl|MIT"
+  "crates/rune-alloc|rune-alloc|rune-ui-alloc|rune_ui_alloc|MIT"
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
   "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
   "crates/rune-json|rune-json|rune-ui-json|rune_ui_json|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "crates/rune-layout|rune-layout|rune-ui-layout|rune_ui_layout|MIT"
   "crates/rune-deflate|rune-deflate|rune-ui-deflate|rune_ui_deflate|MIT"
+  "crates/rune-sha|rune-sha|rune-ui-sha|rune_ui_sha|MIT"
+  "crates/rune-rand|rune-rand|rune-ui-rand|rune_ui_rand|MIT"
   "crates/rune-codecs|rune-codecs|rune-ui-codecs|rune_ui_codecs|MIT"
   "crates/rune-avif-parse|rune-avif-parse|rune-ui-avif-parse|rune_ui_avif_parse|MIT"
   "crates/rune-exr|rune-exr|rune-ui-exr|rune_ui_exr|MIT"
@@ -177,7 +180,6 @@ CRATES=(
   "crates/rune-unicode|rune-unicode|rune-ui-unicode|rune_ui_unicode|MIT AND Unicode-3.0"
   "crates/rune-win32|rune-win32|rune-ui-win32|rune_ui_win32|MIT"
   "crates/rune-objc|rune-objc|rune-ui-objc|rune_ui_objc|MIT"
-  "crates/rune-alloc|rune-alloc|rune-ui-alloc|rune_ui_alloc|MIT"
   "crates/rune-time|rune-time|rune-ui-time|rune_ui_time|MIT"
   "crates/rune-markdown|rune-markdown|rune-ui-markdown|rune_ui_markdown|MIT"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
@@ -198,6 +200,7 @@ CRATES=(
   "crates/rune-vk-ffi|rune-vk-ffi|rune-ui-vk-ffi|rune_ui_vk_ffi|MIT"
   "crates/rune-win-com|rune-win-com|rune-ui-win-com|rune_ui_win_com|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
+  "crates/rune-wgsl-gpu|rune-wgsl-gpu|rune-ui-wgsl-gpu|rune_ui_wgsl_gpu|MIT"
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/rune-image|rune-image|rune-ui-image|rune_ui_image|MIT"
   "crates/rune-hunspell|rune-hunspell|rune-ui-hunspell|rune_ui_hunspell|MIT"
@@ -205,14 +208,23 @@ CRATES=(
   "crates/rune-speech|rune-speech|rune-ui-speech|rune_ui_speech|MIT"
   "crates/rune-brotli|rune-brotli|rune-ui-brotli|rune_ui_brotli|MIT"
   "crates/rune-text-fonts|rune-text-fonts|rune-ui-text-fonts|rune_ui_text_fonts|MIT AND OFL-1.1"
+  "crates/rune-text-raster|rune-text-raster|rune-ui-text-raster|rune_ui_text_raster|MIT"
   "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT"
+  "crates/rune-cpu-boot|rune-cpu-boot|rune-ui-cpu-boot|rune_ui_cpu_boot|MIT"
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
   "crates/rune-transfer|rune-transfer|rune-ui-transfer|rune_ui_transfer|MIT"
   "crates/rune-el|rune-el|rune-ui-el|rune_ui_el|MIT"
-  "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
-  "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
+  "crates/rune-media-surface|rune-media-surface|rune-ui-media-surface|rune_ui_media_surface|MIT"
+  "crates/rune-media-av|rune-media-av|rune-ui-media-av|rune_ui_media_av|MIT"
+  "crates/rune-render-core|rune-render-core|rune-ui-render-core|rune_ui_render_core|MIT"
+  "crates/rune-render-fx|rune-render-fx|rune-ui-render-fx|rune_ui_render_fx|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune-runtime|rune-runtime|rune-ui-runtime|rune_ui_runtime|MIT"
+  "crates/rune-runtime-paint|rune-runtime-paint|rune-ui-runtime-paint|rune_ui_runtime_paint|MIT"
+  "crates/rune-runtime-a11y|rune-runtime-a11y|rune-ui-runtime-a11y|rune_ui_runtime_a11y|MIT"
+  "crates/rune-host|rune-host|rune-ui-host|rune_ui_host|MIT"
+  "crates/rune-shell|rune-shell|rune-ui-shell|rune_ui_shell|MIT"
+  "crates/rune-devtools|rune-devtools|rune-ui-devtools|rune_ui_devtools|MIT"
   "crates/rune-split-macro|rune-split-macro|rune-ui-split-macro|rune_split_macro|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
   "crates/rune-register|rune-register|rune-ui-register|rune_register|MIT"
@@ -221,6 +233,8 @@ CRATES=(
   "crates/rune-mermaid|rune-mermaid|rune-ui-mermaid|rune_mermaid|MIT"
   "crates/rune-kit-core|rune-kit-core|rune-ui-kit-core|rune_kit_core|MIT AND OFL-1.1 AND (MIT OR Apache-2.0) AND Unicode-3.0"
   "crates/rune-kit|rune-kit|rune-ui-kit|rune_kit|MIT"
+  "crates/rune-i18n|rune-i18n|rune-ui-i18n|rune_i18n|MIT AND Unicode-3.0"
+  "crates/rune-notify|rune-notify|rune-ui-notify|rune_notify|MIT"
 )
 CRATE_COUNT="${#CRATES[@]}"
 
@@ -330,7 +344,7 @@ if [ "$local_font_count" -lt 7 ]; then
 fi
 
 # Verify crate-local WGSL shader copies in crates/rune-paint/shaders/ exist and match the
-# canonical shaders in crates/rune-render/src/shaders/ (byte-exact after CRLF -> LF).
+# canonical shaders in crates/rune-render-{core,fx}/src/shaders/ (byte-exact after CRLF -> LF).
 echo "==> Verifying crate-local WGSL shader sources in staged rune-ui-paint"
 PAINT_SHADER_FILES=(
   "clip.wgsl"
@@ -362,12 +376,16 @@ shaders_equal_lf() {
   esac
 }
 for rel in "${PAINT_SHADER_FILES[@]}"; do
-  src_f="$SRC/crates/rune-render/src/shaders/$rel"
+  case "$rel" in
+    layer_blur.wgsl|backdrop_blur.wgsl|backdrop_composite.wgsl) owner="rune-render-fx" ;;
+    *) owner="rune-render-core" ;;
+  esac
+  src_f="$SRC/crates/$owner/src/shaders/$rel"
   dst_f="$SRC/crates/rune-paint/shaders/$rel"
-  [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: crates/%s/src/shaders/%s\n' "$SHORT_SHA" "$owner" "$rel" >&2; exit 1; }
   [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-paint shader missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
   if ! shaders_equal_lf "$src_f" "$dst_f"; then
-    printf 'error: crates/rune-paint/shaders/%s differs from crates/rune-render/src/shaders/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    printf 'error: crates/rune-paint/shaders/%s differs from crates/%s/src/shaders/%s at %s\n' "$rel" "$owner" "$rel" "$SHORT_SHA" >&2
     exit 1
   fi
 done
@@ -494,7 +512,9 @@ rewrite_crate_manifest() {
         pub_name == "rune-ui-headless" || \
         pub_name == "rune-ui-mermaid" || \
         pub_name == "rune-ui-kit-core" || \
-        pub_name == "rune-ui-kit")
+        pub_name == "rune-ui-kit" || \
+        pub_name == "rune-ui-i18n" || \
+        pub_name == "rune-ui-notify")
     }
     function flush_pkg() {
       if (pkg_flushed) return
@@ -718,7 +738,9 @@ scan_tree() {
       | grep -Fv 'host.example.ts.net' \
       | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' \
       | grep -Ev '(^|/)src/platform/macos/drop/staging\.rs:[0-9]+:.*(/private/var/folders)' \
-      | grep -Ev '(^|/)src/platform/macos/drop_tests\.rs:[0-9]+:.*(/Users/alice/|/private/var/folders/)' || true
+      | grep -Ev '(^|/)src/platform/macos/drop_tests\.rs:[0-9]+:.*(/Users/alice/|/private/var/folders/)' \
+      | grep -Ev '(^|/)src/(image_tests|tests|windows_tests)\.rs:[0-9]+:.*(/Users/(me|Alice|A & B|A &amp; B|A%20%26%20B)/)' \
+      | grep -Ev '(^|/)src/ios_tests\.rs:[0-9]+:.*(/private/var/containers/Hello\.app)' || true
     find "$@" -type f \
         ! -path '*/tests/*' \
         ! -path '*/examples/*' \
@@ -829,6 +851,8 @@ rune-ui-headless = "=$VERSION"
 rune-ui-kit-core = { version = "=$VERSION", features = ["markdown", "mermaid", "math"] }
 rune-ui-kit = "=$VERSION"
 rune-ui-register = "=$VERSION"
+rune-ui-i18n = { version = "=$VERSION", features = ["codegen"] }
+rune-ui-notify = "=$VERSION"
 
 [patch.crates-io]
 EOF
@@ -836,7 +860,8 @@ EOF
     IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
     printf '%s = { path = "../unpacked/%s-%s" }\n' "$pub_name" "$pub_name" "$VERSION"
   done
-  for v in "${PATCHED_VENDOR_CRATES[@]}"; do
+  # Guard empty-array expansion for bash < 4.4 (macOS /bin/bash 3.2) under set -u.
+  for v in ${PATCHED_VENDOR_CRATES[@]+"${PATCHED_VENDOR_CRATES[@]}"}; do
     IFS='|' read -r patch_crate patch_path <<< "$v"
     printf '%s = { path = "../../src/%s" }\n' "$patch_crate" "$patch_path"
   done

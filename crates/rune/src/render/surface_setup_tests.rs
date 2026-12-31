@@ -116,6 +116,98 @@ fn switch_backend_recovers_when_pinned_and_never_switches_on_transient_errors() 
     }
 }
 
+#[test]
+fn apple_never_requests_retired_wgpu_backend_switch() {
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+    ] {
+        assert!(!Gpu::allows_native_metal_backend_switch(true, true, kind), "{kind:?}");
+        assert!(!Gpu::allows_native_metal_backend_switch(false, false, kind), "{kind:?}");
+    }
+    assert!(Gpu::allows_native_metal_backend_switch(false, true, Failure::DeviceCreate));
+    assert!(!Gpu::allows_native_metal_backend_switch(false, true, Failure::OutOfMemory));
+    #[cfg(target_vendor = "apple")]
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+        Failure::RepeatedDeviceLost,
+        Failure::SurfaceCreate,
+    ] {
+        assert!(Gpu::next_instance_fallback(true, false, kind, "unsupported").is_none(), "{kind:?}");
+    }
+}
+
+#[test]
+fn apple_latches_metal_unavailable_only_after_all_adapters_fail_device_create() {
+    assert!(Gpu::should_latch_metal_unavailable(
+        true,
+        true,
+        Policy::Automatic,
+        true,
+        true,
+        Failure::DeviceCreate,
+    ));
+    // Non-Apple or non-native-Metal instances never latch Metal unavailable.
+    assert!(!Gpu::should_latch_metal_unavailable(false, true, Policy::Automatic, true, true, Failure::DeviceCreate));
+    assert!(!Gpu::should_latch_metal_unavailable(true, false, Policy::Automatic, true, true, Failure::DeviceCreate));
+    // Pinned adapter (WGPU_ADAPTER_NAME) or terminal GPU policy must never latch globally.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Pinned, true, true, Failure::DeviceCreate));
+    // Adapter-selection failures, skipped surface-unsupported adapters, or early stops must not latch.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, false, true, Failure::DeviceCreate));
+    // Partial failure where at least one adapter succeeded request_device must not latch.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, true, false, Failure::DeviceCreate));
+    // Surface/shader/transient failure kinds must not latch Metal unavailable globally.
+    for kind in [
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+        Failure::RepeatedDeviceLost,
+        Failure::SurfaceCreate,
+    ] {
+        assert!(
+            !Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, true, true, kind),
+            "{kind:?} must not latch Metal unavailable",
+        );
+    }
+}
+
+#[test]
+fn apple_distinct_candidates_check_fails_closed_on_duplicate_adapters() {
+    let cand = |index, name: &str, device| crate::gpu::fallback::Candidate {
+        index,
+        name: name.into(),
+        backend: rune_gpu::Backend::Metal,
+        device_type: rune_gpu::DeviceType::DiscreteGpu,
+        vendor: 0x1002,
+        device,
+        pci: String::new(),
+        surface_supported: true,
+        translucent: false,
+    };
+    let first = cand(0, "AMD FirePro D700", 0x6798);
+    let duplicate = cand(1, "AMD FirePro D700", 0x6798);
+    let distinct = cand(1, "Intel Iris Pro", 0x0d26);
+
+    assert!(!Gpu::all_distinct_candidates_tried(&[], &[]));
+    assert!(Gpu::all_distinct_candidates_tried(std::slice::from_ref(&first), std::slice::from_ref(&first)));
+    assert!(Gpu::all_distinct_candidates_tried(&[first.clone(), distinct.clone()], &[first.clone(), distinct.clone()]));
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), distinct], std::slice::from_ref(&first)));
+    // Identical-model GPUs sharing `same_adapter` identity must fail closed.
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), duplicate.clone()], std::slice::from_ref(&first)));
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), duplicate.clone()], &[first, duplicate]));
+}
+
 /// When the initial instance exposes no adapters (e.g. empty Metal device list), `SwitchBackend`
 /// recovers even under `Policy::Pinned`.
 #[test]
@@ -325,7 +417,7 @@ fn failed_adapter_picks_invoke_diagnostic_hook_outside_gpu_init_lock() {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn windows_dx12_instances_do_not_require_gpu_init_lock() {
     // Holding `GPU_INIT` on the current thread proves neither `Gpu::wgpu_instance` nor
@@ -610,6 +702,48 @@ fn apple_unavailable_backend_error_covers_feature_and_selection_matrix() {
     assert_eq!(super::apple_unavailable_backend_error(), Some(no_backend));
     #[cfg(not(target_vendor = "apple"))]
     assert_eq!(super::apple_unavailable_backend_error(), None);
+}
+
+#[test]
+fn windows_unavailable_backend_error_covers_feature_and_overlay_matrix() {
+    assert_eq!(super::windows_unavailable_backend_error_for(false, false, false), None);
+    assert_eq!(super::windows_unavailable_backend_error_for(true, true, false), None);
+    assert_eq!(super::windows_unavailable_backend_error_for(true, true, true), None);
+
+    let cpu_only = super::windows_unavailable_backend_error_for(true, false, true)
+        .expect("Windows without dx12-backend must return an error");
+    assert_eq!(cpu_only.kind, Failure::DeviceCreate);
+    assert!(cpu_only.message.contains("dx12-backend"), "got {}", cpu_only.message);
+    assert!(!cpu_only.message.contains("cpu-boot"), "got {}", cpu_only.message);
+
+    let neither = super::windows_unavailable_backend_error_for(true, false, false)
+        .expect("Windows without dx12-backend or cpu-boot must return an error");
+    assert_eq!(neither.kind, Failure::DeviceCreate);
+    assert!(neither.message.contains("dx12-backend"), "got {}", neither.message);
+    assert!(neither.message.contains("cpu-boot"), "got {}", neither.message);
+
+    let overlay_cpu = super::windows_overlay_unavailable_backend_error_for(true, false, true, false)
+        .expect("non-compositor overlay without dx12-backend must return an error");
+    assert!(overlay_cpu.message.contains("dx12-backend"), "got {}", overlay_cpu.message);
+    assert!(overlay_cpu.message.contains(".renderer(RendererKind::Cpu)"), "got {}", overlay_cpu.message);
+
+    let overlay_comp = super::windows_overlay_unavailable_backend_error_for(true, false, true, true)
+        .expect("compositor overlay without dx12-backend must return an error");
+    assert_eq!(overlay_comp, cpu_only);
+
+    let overlay_no_cpu = super::windows_overlay_unavailable_backend_error_for(true, false, false, false)
+        .expect("overlay without dx12-backend or cpu-boot must return an error");
+    assert_eq!(overlay_no_cpu, neither);
+
+    assert_eq!(super::windows_overlay_unavailable_backend_error_for(true, true, true, false), None);
+
+    #[cfg(all(target_os = "windows", not(feature = "dx12-backend")))]
+    assert_eq!(
+        super::windows_unavailable_backend_error(),
+        Some(if cfg!(feature = "cpu-boot") { cpu_only } else { neither }),
+    );
+    #[cfg(any(not(target_os = "windows"), feature = "dx12-backend"))]
+    assert_eq!(super::windows_unavailable_backend_error(), None);
 }
 
 #[cfg(not(target_os = "macos"))]

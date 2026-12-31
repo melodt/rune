@@ -2,6 +2,7 @@
 //! per-canvas input/resize/redraw routing, shared-state dirty fan-out, and clean single-island
 //! `IslandHandle::unmount()`.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,12 +21,19 @@ use super::web_math::islands::IslandRegistry;
 use super::{Running, Wake, error, error_with_options, frame, gpu, health, page, web_math};
 
 mod control;
+mod js_bridge;
 mod pending;
+pub(super) mod popup;
 mod start;
+pub(super) use popup::DocScope;
 
-pub use pending::mount_island;
-pub(crate) use pending::{PendingIsland, pending_from_app};
-pub(super) use pending::pending_from_shared;
+pub use js_bridge::{
+    IslandHost, JsIslandHandle, JsMountedIsland, mount_rune_island, register_island,
+    register_json_island, register_value_island, unregister_island,
+};
+pub use pending::{mount_canvas, mount_island};
+#[allow(unused_imports)]
+pub(crate) use pending::{PendingIsland, pending_from_app, pending_from_erased};
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
 /// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
@@ -83,11 +91,13 @@ struct IslandSlot {
     occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
     panic_target: super::panic_hook::TargetGuard,
+    popup: Option<popup::PopupHost>,
 }
 
 impl IslandSlot {
     fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
         self.control.fail(message);
+        if let Some(popup) = &mut self.popup { popup.note_open_failed(message); }
         let canvas = self.window.html_canvas();
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
@@ -119,9 +129,11 @@ impl IslandSlot {
     fn close(self, mark_invisible: bool) {
         self.control.mark_mounted(false);
         let running = self.running.borrow_mut().take();
+        let was_running = running.is_some();
         if let Some(mut r) = running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
+            if self.popup.is_some() { let _ = r.app.run_on_close(); }
             r.close(mark_invisible);
         }
         let pending = self.pending_gpu.borrow_mut().take();
@@ -135,39 +147,133 @@ impl IslandSlot {
         }
         drop(self.window);
         self.borrowed.give_back();
+        if let Some(popup) = self.popup { popup.close(was_running); }
     }
+}
+
+fn pending_key(pending: &PendingIsland) -> Option<&str> {
+    Some(pending.registry_key.as_str())
+}
+
+fn pending_canvas(pending: &PendingIsland) -> Option<&web_sys::HtmlCanvasElement> {
+    pending.canvas.as_ref()
+}
+
+fn pending_extras(pending: &PendingIsland) -> &[PendingIsland] {
+    pending.extra_windows.as_slice()
+}
+
+fn shared_target_conflicts(
+    raw: &str,
+    registry_key: Option<&str>,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+) -> bool {
+    if crate::app::web_island::is_direct_canvas(raw) {
+        let peeked = canvas.and_then(|_| crate::app::web_island::peek_direct_canvas(raw));
+        web_math::canvas::targets_conflict(None, peeked.as_ref(), registry_key, canvas)
+    } else {
+        if web_math::canvas::targets_conflict(Some(raw), None, registry_key, canvas) {
+            return true;
+        }
+        let resolved = canvas.and_then(|_| super::canvas::resolve_by_id(raw).ok());
+        web_math::canvas::targets_conflict(None, resolved.as_ref(), None, canvas)
+    }
+}
+
+fn pending_tree_conflicts(
+    pending: &PendingIsland,
+    registry_key: Option<&str>,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+) -> bool {
+    web_math::canvas::pending_targets_conflict(
+        pending,
+        registry_key,
+        canvas,
+        &pending_key,
+        &pending_canvas,
+        &|p: &PendingIsland| {
+            p.shared_targets
+                .iter()
+                .any(|raw| shared_target_conflicts(raw, registry_key, canvas))
+        },
+        &pending_extras,
+    )
+}
+
+fn has_canvas_conflict(
+    registry: &IslandRegistry,
+    queued: &[PendingIsland],
+    primary: Option<&web_sys::HtmlCanvasElement>,
+    active: &[(u64, web_sys::HtmlCanvasElement)],
+    registry_key: Option<&str>,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+) -> bool {
+    if registry_key.is_some_and(|key| registry.has_canvas(key))
+        || queued
+            .iter()
+            .any(|p| pending_tree_conflicts(p, registry_key, canvas))
+    {
+        return true;
+    }
+    let Some(el) = canvas else { return false };
+    primary.is_some_and(|p| p == el) || active.iter().any(|(_, c)| c == el)
 }
 
 /// Manages all mounted web canvas islands sharing `Browser`'s event loop.
 pub(super) struct IslandManager {
     pub(super) registry: Rc<RefCell<IslandRegistry>>,
     pub(super) queued: Rc<RefCell<Vec<PendingIsland>>>,
+    pub(super) primary_canvas: Rc<RefCell<Option<web_sys::HtmlCanvasElement>>>,
+    pub(super) active_canvases: Rc<RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>>>,
+    pub(super) primary_window_key: Option<String>,
     slots: Vec<IslandSlot>,
 }
 
 impl IslandManager {
-    pub(super) fn new(primary_canvas: Option<String>, primary_alive: bool, primary_inline: bool) -> Self {
+    pub(super) fn new(
+        primary_key: Option<String>,
+        primary_canvas: Option<web_sys::HtmlCanvasElement>,
+        primary_alive: bool,
+        primary_inline: bool,
+    ) -> Self {
         Self {
-            registry: Rc::new(RefCell::new(IslandRegistry::new(primary_canvas, primary_alive, primary_inline))),
+            registry: Rc::new(RefCell::new(IslandRegistry::new(primary_key, primary_alive, primary_inline))),
             queued: Rc::new(RefCell::new(Vec::new())),
+            primary_canvas: Rc::new(RefCell::new(primary_canvas)),
+            active_canvases: Rc::new(RefCell::new(Vec::new())),
+            primary_window_key: None,
             slots: Vec::new(),
         }
     }
 
+    pub(super) fn set_primary_canvas(&self, canvas: web_sys::HtmlCanvasElement) {
+        *self.primary_canvas.borrow_mut() = Some(canvas);
+    }
+
+    pub(super) fn retire_primary(&self) {
+        self.registry.borrow_mut().retire_primary();
+        *self.primary_canvas.borrow_mut() = None;
+    }
+
+    pub(super) fn has_active_canvas(&self, registry_key: &str, canvas: &web_sys::HtmlCanvasElement) -> bool {
+        has_canvas_conflict(
+            &self.registry.borrow(),
+            &[],
+            self.primary_canvas.borrow().as_ref(),
+            &self.active_canvases.borrow(),
+            Some(registry_key),
+            Some(canvas),
+        )
+    }
+
     pub(super) fn enqueue(&self, island: PendingIsland) -> Result<(), String> {
-        if let Err(err) = IslandRegistry::validate_canvas_id(&island.canvas_id) {
-            island.control.fail(err.clone());
-            return Err(err);
-        }
-        let dup = self.registry.borrow().has_canvas(&island.canvas_id)
-            || self.queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
-        if dup {
-            let err = format!("canvas #{} is already mounted by a Rune island", island.canvas_id);
-            island.control.fail(err.clone());
-            return Err(err);
-        }
-        self.queued.borrow_mut().push(island);
-        Ok(())
+        enqueue_into(
+            &self.registry,
+            &self.queued,
+            &self.primary_canvas,
+            &self.active_canvases,
+            island,
+        )
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -182,38 +288,56 @@ impl IslandManager {
         self.registry.borrow().should_exit_loop() && self.queued.borrow().is_empty()
     }
 
-    /// Registers this manager on `page` so dynamic `mount_island` calls and sibling inline
-    /// `App::canvas_id` apps attach onto this live event loop.
+    /// Registers this manager on `page` so dynamic `mount_island` / `mount_canvas` calls and
+    /// sibling inline `App::canvas_id` / `App::canvas` apps attach onto this live event loop.
     pub(super) fn install_page_host(&self, proxy: &EventLoopProxy<Wake>) {
-        let queued = self.queued.clone();
-        let registry = self.registry.clone();
+        let (a_reg, a_q, a_pri, a_act) = (
+            self.registry.clone(),
+            self.queued.clone(),
+            self.primary_canvas.clone(),
+            self.active_canvases.clone(),
+        );
         let wake_proxy = proxy.clone();
-        let check_registry = self.registry.clone();
-        let check_queued = self.queued.clone();
+        let (c_reg, c_q, c_pri, c_act) = (
+            self.registry.clone(),
+            self.queued.clone(),
+            self.primary_canvas.clone(),
+            self.active_canvases.clone(),
+        );
+        let (h_reg, h_q, h_pri, h_act) = (
+            self.registry.clone(),
+            self.queued.clone(),
+            self.primary_canvas.clone(),
+            self.active_canvases.clone(),
+        );
         page::set_host(
             Box::new(move |island| {
-                if let Err(err) = IslandRegistry::validate_canvas_id(&island.canvas_id) {
-                    island.control.fail(err.clone());
-                    return Err(err);
-                }
-                let dup = registry.borrow().has_canvas(&island.canvas_id)
-                    || queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
-                if dup {
-                    let err = format!("canvas #{} is already mounted by a Rune island", island.canvas_id);
-                    island.control.fail(err.clone());
-                    return Err(err);
-                }
-                queued.borrow_mut().push(island);
+                enqueue_into(&a_reg, &a_q, &a_pri, &a_act, island)?;
                 wake_proxy.send_event(Wake::Islands).ok();
                 Ok(())
             }),
-            Box::new(move |canvas_id, embedded, document| {
-                if let Some(id) = canvas_id
-                    && check_queued.borrow().iter().any(|p| p.canvas_id == id)
-                {
-                    return Err(format!("canvas #{id} is already mounted by a Rune island"));
+            Box::new(move |registry_key, display_id, canvas, embedded, document| {
+                if has_canvas_conflict(
+                    &c_reg.borrow(),
+                    &c_q.borrow(),
+                    c_pri.borrow().as_ref(),
+                    &c_act.borrow(),
+                    registry_key,
+                    canvas,
+                ) {
+                    return Err(super::canvas::already_mounted(display_id));
                 }
-                check_registry.borrow().can_attach_inline_app(canvas_id, embedded, document)
+                c_reg.borrow().can_attach_inline_app(registry_key, embedded, document)
+            }),
+            Box::new(move |registry_key, canvas| {
+                has_canvas_conflict(
+                    &h_reg.borrow(),
+                    &h_q.borrow(),
+                    h_pri.borrow().as_ref(),
+                    &h_act.borrow(),
+                    registry_key,
+                    Some(canvas),
+                )
             }),
         );
     }
@@ -241,6 +365,7 @@ impl IslandManager {
         if let Some(pos) = self.slots.iter().position(|s| s.id == id) {
             let slot = self.slots.swap_remove(pos);
             self.registry.borrow_mut().unregister(slot.id);
+            self.active_canvases.borrow_mut().retain(|(sid, _)| *sid != slot.id);
             let other_slots_sharing_core = self
                 .slots
                 .iter()
@@ -293,7 +418,7 @@ impl IslandManager {
             let should_unmount = if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
                 let (reveal_redraw, should_end) = r.handle_occluded(
                     occluded,
-                    !self.slots[idx].shared.is_visible(),
+                    r.is_doc_hidden(),
                     &self.slots[idx].window,
                 );
                 if reveal_redraw && !should_end {
@@ -311,7 +436,7 @@ impl IslandManager {
         }
         if matches!(event, WindowEvent::RedrawRequested) {
             if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
-                if !self.slots[idx].occluded && self.slots[idx].shared.is_visible() {
+                if !self.slots[idx].occluded && r.is_doc_visible() {
                     let _ = r.note_occluded(false);
                 }
                 r.note_redraw_delivered();
@@ -341,6 +466,7 @@ impl IslandManager {
                 r.frame_touch.mark_full();
                 r.frame_cap.arm_urgent();
                 r.resize_surface(&slot.window, size, slot.window.scale_factor() as f32);
+                if let Some(popup) = &slot.popup { popup.sync_placement(slot.window.scale_factor()); }
                 slot.resize_redraw.resized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -457,12 +583,20 @@ impl IslandManager {
         for slot in &self.slots {
             let mut needs_redraw = false;
             {
-                let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
+                let Ok(mut running) = slot.running.try_borrow_mut() else {
+                    let retry = Instant::now() + frame::raf_stall::BUSY_BORROW_RETRY;
+                    if earliest.is_none_or(|best| retry < best) {
+                        earliest = Some(retry);
+                    }
+                    continue;
+                };
                 let Some(r) = &mut *running else { continue };
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
-                let hidden = !slot.shared.is_visible();
-                if r.poll_first_ready_fallback(&slot.window, now) {
+                let hidden = r.is_doc_hidden();
+                if r.poll_first_ready_fallback(&slot.window, now)
+                    || r.check_and_catch_up_raf_stall(hidden, &slot.window, now)
+                {
                     to_unmount.push(slot.id);
                     continue;
                 }
@@ -530,7 +664,7 @@ impl IslandManager {
         let now = Instant::now();
         let mut to_unmount = Vec::new();
         for slot in &self.slots {
-            let mut running = slot.running.borrow_mut();
+            let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
             let Some(r) = &mut *running else { continue };
             let _island = r.panic_target.enter();
             let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
@@ -538,15 +672,15 @@ impl IslandManager {
                 to_unmount.push(slot.id);
                 continue;
             }
-            let covered = web_math::raf_wake::web_timer_wake_covered(
-                r.raf_wake,
-                !slot.shared.is_visible(),
-                r.suspended,
-            );
-            if covered {
-                if r.handle_covered_timer_wake(&slot.window, now) {
-                    to_unmount.push(slot.id);
-                }
+            let hidden = r.is_doc_hidden();
+            let entered_stall = r.promote_raf_stall_if_due(hidden, now);
+            if web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
+                let end = if entered_stall {
+                    r.run_stalled_catch_up_wake(&slot.window, now)
+                } else {
+                    r.handle_covered_timer_wake(&slot.window, now)
+                };
+                if end { to_unmount.push(slot.id); }
             } else if r.handle_visible_timer_wake(&slot.window, now) {
                 to_unmount.push(slot.id);
             }
@@ -558,19 +692,96 @@ impl IslandManager {
 
     /// Tears down every remaining island when the shared browser event loop exits.
     pub(super) fn close_all(&mut self) {
-        fn close_pending(pending: PendingIsland) {
+        fn close_pending(mut pending: PendingIsland) {
             pending.control.mark_mounted(false);
-            for extra in pending.extra_windows {
-                close_pending(extra);
-            }
+            if let Some(popup) = pending.popup.take() { popup.handle.mark_closed(Some("parent window is closed".into())); }
+            for extra in pending.extra_windows { close_pending(extra); }
         }
         let queued = std::mem::take(&mut *self.queued.borrow_mut());
         for pending in queued {
             close_pending(pending);
         }
+        *self.primary_canvas.borrow_mut() = None;
+        self.active_canvases.borrow_mut().clear();
         for slot in std::mem::take(&mut self.slots) {
             self.registry.borrow_mut().unregister(slot.id);
             slot.close(true);
         }
     }
+}
+
+fn check_enqueue_tree(
+    registry: &IslandRegistry,
+    queued: &[PendingIsland],
+    primary: Option<&web_sys::HtmlCanvasElement>,
+    active: &[(u64, web_sys::HtmlCanvasElement)],
+    node: &PendingIsland,
+) -> Result<(), String> {
+    IslandRegistry::validate_canvas_id(&node.registry_key)?;
+    if has_canvas_conflict(
+        registry,
+        queued,
+        primary,
+        active,
+        Some(&node.registry_key),
+        node.canvas.as_ref(),
+    ) {
+        return Err(super::canvas::already_mounted(&node.canvas_id));
+    }
+    for raw in &node.shared_targets {
+        let (display, key_opt, resolved) = if crate::app::web_island::is_direct_canvas(raw) {
+            (
+                crate::app::web_island::display_canvas_id(raw),
+                None,
+                crate::app::web_island::peek_direct_canvas(raw),
+            )
+        } else {
+            (
+                raw.as_str(),
+                Some(raw.as_str()),
+                super::canvas::resolve_by_id(raw).ok(),
+            )
+        };
+        if has_canvas_conflict(
+            registry,
+            queued,
+            primary,
+            active,
+            key_opt,
+            resolved.as_ref(),
+        ) {
+            return Err(super::canvas::already_mounted(display));
+        }
+    }
+    for extra in &node.extra_windows {
+        check_enqueue_tree(registry, queued, primary, active, extra)?;
+    }
+    Ok(())
+}
+
+fn fail_pending_tree(mut node: PendingIsland, err: &str) {
+    node.control.fail(err);
+    if let Some(popup) = node.popup.take() { popup.fail(err); }
+    for extra in node.extra_windows { fail_pending_tree(extra, err); }
+}
+
+fn enqueue_into(
+    registry: &Rc<RefCell<IslandRegistry>>,
+    queued: &Rc<RefCell<Vec<PendingIsland>>>,
+    primary: &Rc<RefCell<Option<web_sys::HtmlCanvasElement>>>,
+    active: &Rc<RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>>>,
+    island: PendingIsland,
+) -> Result<(), String> {
+    if let Err(err) = check_enqueue_tree(
+        &registry.borrow(),
+        &queued.borrow(),
+        primary.borrow().as_ref(),
+        &active.borrow(),
+        &island,
+    ) {
+        fail_pending_tree(island, &err);
+        return Err(err);
+    }
+    queued.borrow_mut().push(island);
+    Ok(())
 }

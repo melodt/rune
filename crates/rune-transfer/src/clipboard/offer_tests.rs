@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::offer::{
     MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST, SelectionKind,
     assemble_offered_content, decode_primary_text, match_mime, normalize_offered_types,
-    parse_uri_list_paths, uri_list_from_paths,
+    parse_uri_list_paths, read_matching_mime, uri_list_from_paths,
 };
 use super::windows::{
     WinFormatKind, decode_utf16_nul, encode_utf16_nul, mime_to_win_format, pack_hdrop,
@@ -562,4 +562,318 @@ fn clipboard_content_and_offer_url_round_trip_and_linux_uri_list() {
     .expect("assembled file content");
     assert_eq!(file_read.files(), &[std::path::PathBuf::from("/tmp/doc.pdf")]);
     assert_eq!(file_read.url(), None);
+}
+
+#[test]
+fn assemble_offered_content_falls_back_across_offered_text_aliases() {
+    let arboard = vec![
+        "UTF8_STRING".into(),
+        "text/plain;charset=utf-8".into(),
+        "text/plain;charset=UTF-8".into(),
+        "TARGETS".into(),
+    ];
+
+    // 1. arboard 3.6.1 TARGETS: both text/plain;charset=* atoms return None; falls back to UTF8_STRING.
+    let mut queries = Vec::new();
+    let content = assemble_offered_content(arboard.clone(), false, |req, matched| {
+        assert_eq!(req, MIME_TEXT_UTF8);
+        queries.push(matched.to_owned());
+        (matched == "UTF8_STRING").then(|| b"hello".to_vec())
+    })
+    .expect("fallback to UTF8_STRING");
+    assert_eq!(
+        queries,
+        vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
+    );
+    assert_eq!(content.text(), "hello");
+
+    // 2. Distinct-case X11 atom: lowercase returns None, uppercase returns Some("upper").
+    let mut case_queries = Vec::new();
+    let upper = assemble_offered_content(arboard.clone(), false, |_, matched| {
+        case_queries.push(matched.to_owned());
+        (matched == "text/plain;charset=UTF-8").then(|| b"upper".to_vec())
+    })
+    .expect("fallback to uppercase charset atom");
+    assert_eq!(case_queries, vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8"]);
+    assert_eq!(upper.text(), "upper");
+
+    // 3. All offered text aliases return None: returns None (all=false) without probing unoffered aliases
+    //    or repeating exact duplicate entries.
+    let mut dup_offered = arboard.clone();
+    dup_offered.push("UTF8_STRING".into());
+    let mut miss_queries = Vec::new();
+    let miss = assemble_offered_content(dup_offered, false, |_, matched| {
+        miss_queries.push(matched.to_owned());
+        None
+    });
+    assert_eq!(miss, None);
+    assert_eq!(
+        miss_queries,
+        vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
+    );
+
+    // 4. First offered text alias serves Some(b"") (empty text): stops immediately without falling back.
+    let mut empty_queries = Vec::new();
+    let empty = assemble_offered_content(arboard.clone(), false, |_, matched| {
+        empty_queries.push(matched.to_owned());
+        match matched {
+            "text/plain;charset=utf-8" => Some(Vec::new()),
+            "UTF8_STRING" => Some(b"stale".to_vec()),
+            _ => None,
+        }
+    })
+    .expect("served empty text stays Some");
+    assert_eq!(empty_queries, vec!["text/plain;charset=utf-8"]);
+    assert_eq!(empty.text(), "");
+    assert!(empty.has_plain());
+
+    // 5. Direct read_matching_mime (shared with X11 read_format_for) mirrors the same fallback
+    //    for plain text and queries non-plain MIME types only on exact match.
+    let mut direct_queries = Vec::new();
+    let direct = read_matching_mime(&arboard, MIME_TEXT_PLAIN, |matched| {
+        direct_queries.push(matched.to_owned());
+        (matched == "UTF8_STRING").then(|| b"from-utf8".to_vec())
+    });
+    assert_eq!(direct.as_deref(), Some(b"from-utf8".as_slice()));
+    assert_eq!(
+        direct_queries,
+        vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
+    );
+    assert_eq!(read_matching_mime(&arboard, "application/x-other", |_| unreachable!()), None);
+
+    // 6. Explicit non-canonical text targets (STRING, UTF8_STRING, TEXT) stay exact-format only
+    //    and never fall back to differently encoded aliases on refusal or absence.
+    let mut explicit_offered = arboard.clone();
+    explicit_offered.extend(["STRING".into(), "TEXT".into()]);
+    for (req, serve) in [
+        ("STRING", "UTF8_STRING"),
+        ("UTF8_STRING", "STRING"),
+        ("TEXT", "UTF8_STRING"),
+    ] {
+        let mut seen = Vec::new();
+        let got = read_matching_mime(&explicit_offered, req, |matched| {
+            seen.push(matched.to_owned());
+            (matched == serve).then(|| b"other-encoding".to_vec())
+        });
+        assert_eq!(got, None, "explicit {req} must not fall back to {serve}");
+        assert_eq!(seen, vec![req]);
+    }
+    assert_eq!(read_matching_mime(&arboard, "STRING", |_| unreachable!()), None);
+    assert_eq!(
+        read_matching_mime(&arboard, MIME_TEXT_UTF8, |m| (m == "UTF8_STRING").then(|| b"ok".to_vec()))
+            .as_deref(),
+        Some(b"ok".as_slice()),
+    );
+}
+
+#[test]
+fn clear_offer_withdraws_owned_offer_and_spares_peer_or_plain_or_secret() {
+    let board = memory();
+
+    // 1. Owned offer is cleared and `on_lost` fires exactly once.
+    let lost = Arc::new(AtomicUsize::new(0));
+    let lost_cb = Arc::clone(&lost);
+    let offer = ClipboardOffer::new()
+        .mime("x-special/gnome-copied-files", b"cut\nfile:///a".to_vec())
+        .text("/a")
+        .on_lost(move || { lost_cb.fetch_add(1, Ordering::SeqCst); });
+    board.handle(Request::Write(ClipboardWrite::offer(offer), None));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/a"));
+    board.handle(Request::ClearOffer(None));
+    assert!(board.content().is_none(), "withdrawn offer must leave clipboard empty");
+    assert_eq!(lost.load(Ordering::SeqCst), 1);
+    // Repeated withdraw is a no-op.
+    board.handle(Request::ClearOffer(None));
+    assert_eq!(lost.load(Ordering::SeqCst), 1);
+
+    // 2. Peer takeover is never cleared.
+    let lost2 = Arc::new(AtomicUsize::new(0));
+    let lost2_cb = Arc::clone(&lost2);
+    let offer2 = ClipboardOffer::new()
+        .text("/b")
+        .on_lost(move || { lost2_cb.fetch_add(1, Ordering::SeqCst); });
+    board.handle(Request::Write(ClipboardWrite::offer(offer2), None));
+    board.set_text("peer");
+    board.handle(Request::ClearOffer(None));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("peer"));
+    assert_eq!(lost2.load(Ordering::SeqCst), 1);
+
+    // 3. Plain text copy is not cleared by `ClearOffer`.
+    board.handle(Request::Write(ClipboardWrite::new(ClipboardContent::new("plain")), None));
+    board.handle(Request::ClearOffer(None));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("plain"));
+}
+
+#[test]
+fn clear_offer_by_token_withdraws_only_matching_offer() {
+    let board = memory();
+
+    // 1. Cut A, then copy B with identical MIME types (e.g. another window of the same app).
+    let lost_a = Arc::new(AtomicUsize::new(0));
+    let lost_a_cb = Arc::clone(&lost_a);
+    let (write_a, token_a) = ClipboardWrite::offer_with_token(
+        ClipboardOffer::new()
+            .mime("x-special/gnome-copied-files", b"cut\nfile:///a".to_vec())
+            .text("/a")
+            .on_lost(move || { lost_a_cb.fetch_add(1, Ordering::SeqCst); }),
+    );
+    board.handle(Request::Write(write_a, None));
+
+    let lost_b = Arc::new(AtomicUsize::new(0));
+    let lost_b_cb = Arc::clone(&lost_b);
+    let (write_b, token_b) = ClipboardWrite::offer_with_token(
+        ClipboardOffer::new()
+            .mime("x-special/gnome-copied-files", b"cut\nfile:///b".to_vec())
+            .text("/b")
+            .on_lost(move || { lost_b_cb.fetch_add(1, Ordering::SeqCst); }),
+    );
+    assert_ne!(token_a, token_b);
+    board.handle(Request::Write(write_b, None));
+    assert_eq!(lost_a.load(Ordering::SeqCst), 1);
+    assert_eq!(lost_b.load(Ordering::SeqCst), 0);
+
+    // Clearing stale token A leaves B intact and does not fire B's `on_lost`.
+    board.handle(Request::ClearOffer(Some(token_a)));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/b"));
+    assert_eq!(lost_b.load(Ordering::SeqCst), 0);
+
+    // Clearing matching token B withdraws B and fires `on_lost` once.
+    board.handle(Request::ClearOffer(Some(token_b)));
+    assert!(board.content().is_none());
+    assert_eq!(lost_b.load(Ordering::SeqCst), 1);
+
+    // 2. External replacement makes the token stale even without another in-app copy.
+    let (write_c, token_c) = ClipboardWrite::offer_with_token(ClipboardOffer::new().text("/c"));
+    board.handle(Request::Write(write_c, None));
+    board.set_text("external");
+    board.handle(Request::ClearOffer(Some(token_c)));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("external"));
+
+    // 3. A failed newer write keeps the earlier offer's token active.
+    let (write_d, token_d) = ClipboardWrite::offer_with_token(ClipboardOffer::new().text("/d"));
+    board.handle(Request::Write(write_d, None));
+    board.fail_writes(Some("boom"));
+    let (write_e, token_e) = ClipboardWrite::offer_with_token(ClipboardOffer::new().text("/e"));
+    board.handle(Request::Write(write_e, None));
+    board.fail_writes(None);
+    board.handle(Request::ClearOffer(Some(token_e)));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/d"));
+    board.handle(Request::ClearOffer(Some(token_d)));
+    assert!(board.content().is_none());
+}
+
+#[cfg(all(feature = "bmp", not(target_arch = "wasm32")))]
+fn make_bmp_24(width: i32, height: i32, pixel_offset: u32, pixels: &[u8]) -> Vec<u8> {
+    let total = (54usize + pixels.len()) as u32;
+    let mut out = Vec::with_capacity(54 + pixels.len());
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&pixel_offset.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(pixels);
+    out
+}
+
+#[cfg(all(feature = "bmp", not(target_arch = "wasm32")))]
+#[test]
+fn assemble_offered_content_decodes_bmp_under_image_png_and_image_bmp() {
+    use super::offer::decode_offered_image;
+
+    // 3x2 24-bit BGR rows padded to 12-byte stride (3 bytes padding per row).
+    let top_row = [0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0];
+    let bot_row = [255, 255, 255, 10, 20, 30, 0, 0, 0, 0, 0, 0];
+    let mut bottom_up_px = Vec::new();
+    bottom_up_px.extend_from_slice(&bot_row);
+    bottom_up_px.extend_from_slice(&top_row);
+    let bmp_bottom_up = make_bmp_24(3, 2, 54, &bottom_up_px);
+
+    let mut top_down_px = Vec::new();
+    top_down_px.extend_from_slice(&top_row);
+    top_down_px.extend_from_slice(&bot_row);
+    let bmp_top_down = make_bmp_24(3, -2, 54, &top_down_px);
+
+    #[cfg(feature = "png")]
+    let expected_rgba = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+        255, 255, 255, 255, 30, 20, 10, 255, 0, 0, 0, 255,
+    ];
+
+    // 1. Valid PNG under image/png passes through verbatim without probing image/bmp.
+    let real_png = crate::drag_out::encode_png(1, 1, &[12, 34, 56, 255]).expect("encode png");
+    let offered = vec!["image/bmp".to_owned(), MIME_PNG.to_owned()];
+    let mut queries = Vec::new();
+    let passthrough = assemble_offered_content(offered.clone(), true, |_, matched| {
+        queries.push(matched.to_owned());
+        (matched == MIME_PNG).then(|| real_png.clone())
+    })
+    .expect("png content");
+    assert_eq!(queries, vec![MIME_PNG]);
+    assert_eq!(passthrough.image().expect("png image").png(), real_png.as_slice());
+
+    // 2. BMP bytes served under image/png (bottom-up and top-down) decode to PNG without querying image/bmp.
+    for bmp in [&bmp_bottom_up, &bmp_top_down] {
+        let mut seen = Vec::new();
+        let content = assemble_offered_content(offered.clone(), true, |_, matched| {
+            seen.push(matched.to_owned());
+            (matched == MIME_PNG).then(|| bmp.clone())
+        })
+        .expect("bmp-under-png content");
+        assert_eq!(seen, vec![MIME_PNG]);
+        let img = content.image().expect("decoded clipboard image");
+        assert_eq!(img.size(), (3, 2));
+        assert!(img.png().starts_with(b"\x89PNG\r\n\x1a\n"));
+        #[cfg(feature = "png")]
+        assert_eq!(rune_image::png_rgba8(img.png()).expect("decode png").as_raw(), &expected_rgba);
+    }
+
+    // 3. Corrupt/truncated image/png falls back to image/bmp; image/bmp-only also decodes.
+    let fallback = assemble_offered_content(offered.clone(), true, |_, matched| match matched {
+        MIME_PNG => Some(b"\x89PNG\r\n\x1a\ntruncated".to_vec()),
+        "image/bmp" => Some(bmp_bottom_up.clone()),
+        _ => None,
+    })
+    .expect("fallback content");
+    assert_eq!(fallback.image().map(ClipboardImage::size), Some((3, 2)));
+
+    let bmp_only = assemble_offered_content(vec!["image/bmp".into()], true, |req, matched| {
+        assert_eq!((req, matched), ("image/bmp", "image/bmp"));
+        Some(bmp_bottom_up.clone())
+    })
+    .expect("bmp-only content");
+    assert_eq!(bmp_only.image().map(ClipboardImage::size), Some((3, 2)));
+
+    // 4. all=false skips both image/png and image/bmp.
+    assert_eq!(
+        assemble_offered_content(offered, false, |_, _| unreachable!("images skipped when all=false")),
+        None,
+    );
+
+    // 5. Malformed, truncated, overflowing, and oversized BMP payloads are rejected cleanly.
+    let bad_payloads = [
+        Vec::new(),
+        b"BM".to_vec(),
+        make_bmp_24(3, 2, 54, &[0u8; 8]),
+        make_bmp_24(3, 2, 10, &bottom_up_px),
+        make_bmp_24(3, 2, 9999, &bottom_up_px),
+        make_bmp_24(0, 2, 54, &bottom_up_px),
+        make_bmp_24(-3, 2, 54, &bottom_up_px),
+        make_bmp_24(3, 0, 54, &bottom_up_px),
+        make_bmp_24(3, i32::MIN, 54, &bottom_up_px),
+        make_bmp_24(9_000, 1, 54, &[]),
+        make_bmp_24(100_000, 100_000, 54, &[]),
+    ];
+    for bad in bad_payloads {
+        assert!(decode_offered_image(bad).is_none());
+    }
+    let mut over_cap = vec![0u8; MAX_IMAGE_BYTES + 1];
+    over_cap[..2].copy_from_slice(b"BM");
+    assert!(decode_offered_image(over_cap).is_none());
 }

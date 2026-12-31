@@ -65,6 +65,8 @@ mod require;
 mod script;
 #[cfg(feature = "runtime")]
 mod scroll;
+#[cfg(feature = "runtime")]
+mod signal;
 mod sources;
 #[cfg(feature = "runtime")]
 mod task;
@@ -116,7 +118,11 @@ pub use options::EventRouter;
 #[cfg(feature = "runtime")]
 pub use options::RoutedEvent;
 #[cfg(feature = "runtime")]
+pub use options::PollBudget;
+#[cfg(feature = "runtime")]
 pub use options::ScriptOptions;
+#[cfg(feature = "runtime")]
+pub use options::ScrollWrap;
 #[cfg(feature = "runtime")]
 pub use options::Shadows;
 pub use psychoscript;
@@ -150,6 +156,8 @@ pub use ui::default_palette;
 pub use ui::host::Handler;
 #[cfg(feature = "runtime")]
 pub use ui::host::HostNode;
+#[cfg(feature = "runtime")]
+pub use ui::host::Invoker;
 #[cfg(feature = "runtime")]
 pub use ui::host::NodeArgs;
 #[cfg(feature = "runtime")]

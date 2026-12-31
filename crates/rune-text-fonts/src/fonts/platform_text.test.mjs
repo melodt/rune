@@ -282,12 +282,24 @@ test('rasterizeBatch packs multiple glyphs onto one canvas strip with a single g
             writable: true,
         });
 
+        // Pure monochrome strip completes in a single getImageData readback (no #000 probe).
+        rasterizeBatch(
+            '400 14px system-ui, sans-serif',
+            false,
+            '',
+            'A B',
+            new Uint32Array([1, 2, 3]),
+            new Float64Array([0.0, 0.0, 0.5]),
+        );
+        assert.equal(readbacks, 1, 'monochrome strip must complete in one getImageData call');
+        readbacks = 0;
+
         // Mix mono ('A'), colour emoji ('🔥' = 2 UTF-16 units), oversized ('HUGE'), empty (' '), mono ('B').
         const texts = 'A🔥HUGE B';
         const textEnds = new Uint32Array([1, 3, 7, 8, 9]);
         const phases = new Float64Array([0.0, 0.25, 0.0, 0.0, 0.5]);
         const packed = rasterizeBatch('400 14px system-ui, sans-serif', false, '', texts, textEnds, phases);
-        assert.equal(readbacks, 1, 'entire strip must complete in one getImageData call');
+        assert.equal(readbacks, 2, 'strip with a suspect glyph uses one #fff readback plus one batched #000 probe');
 
         const view = new DataView(packed.buffer);
         const records = [];
@@ -376,6 +388,396 @@ test('rasterizeBatch isolates glyphs wider than 2048px into solo strips and shri
         assert.deepEqual(stripDims[2][2], ['B']);
         assert.ok(canvas.width <= 2048, 'oversized canvas width shrinks back after solo strip');
         assert.ok(packed.length > 60);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('measureRun keeps exact prefix calls at boundary 64 and switches to deduplicated linear fallback above 64', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const calls = [];
+    let fullOverride = null;
+    let segOverride = null;
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        measureText(t) {
+            calls.push({ text: t, direction: this.direction, len: t.length });
+            if (fullOverride !== null && t.length > 64) return { width: fullOverride(t) };
+            if (segOverride !== null) return { width: segOverride(t) };
+            return { width: t.length * 5 };
+        },
+    };
+    const install = () => {
+        _resetCanvasForTests();
+        calls.length = 0;
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+    };
+    const makeEnds = (n) => Uint32Array.from({ length: n }, (_, i) => i + 1);
+    const assertMonotonic = (arr, expectedFull, label) => {
+        assert.equal(arr[arr.length - 1], expectedFull, `${label}: exact final advance`);
+        for (let i = 1; i < arr.length; i++) {
+            assert.ok(arr[i] >= arr[i - 1], `${label}: non-monotonic at ${i}: ${arr[i - 1]} > ${arr[i]}`);
+        }
+    };
+    try {
+        // Boundary 64: exact prefix-by-prefix path (64 measureText calls).
+        install();
+        const w64 = 'a'.repeat(64);
+        const out64 = measureRun('400 14px sans-serif', w64, false, 'en', new Uint32Array([0, 64, 64]), makeEnds(64));
+        assert.equal(calls.length, 64);
+        assertMonotonic(out64, 320, 'len-64');
+
+        // Boundary 65: deduplicated linear path (full + 'a' = 2 calls).
+        install();
+        const w65 = 'a'.repeat(65);
+        const out65 = measureRun('400 14px sans-serif', w65, false, 'en', new Uint32Array([0, 65, 65]), makeEnds(65));
+        assert.equal(calls.length, 2);
+        assertMonotonic(out65, 325, 'len-65');
+
+        // 800 repeated Arabic letters (RTL): joined width scaled cleanly in 2 calls (801 UTF-16 units, not 320k).
+        install();
+        fullOverride = () => 2400.25;
+        segOverride = () => 7.5;
+        const ar800 = '\u0628'.repeat(800);
+        const outAr = measureRun('400 14px sans-serif', ar800, true, 'ar', new Uint32Array([0, 800, 800]), makeEnds(800));
+        assert.equal(calls.length, 2);
+        assert.equal(calls.reduce((a, c) => a + c.len, 0), 801);
+        assert.equal(calls[0].direction, 'rtl');
+        assertMonotonic(outAr, 2400.25, 'ar-800');
+        assert.ok(Math.abs(outAr[0] - 2400.25 / 800) < 1e-6);
+
+        // Mixed distinct graphemes (200 chars): O(n) UTF-16 units and exact final width.
+        install();
+        fullOverride = () => 999.5;
+        segOverride = (t) => (t.charCodeAt(0) % 7) + 1;
+        const mixed = Array.from({ length: 200 }, (_, i) => String.fromCharCode(0x0620 + (i % 40))).join('');
+        const outMix = measureRun('400 14px sans-serif', mixed, true, 'ar', new Uint32Array([0, 200, 200]), makeEnds(200));
+        assert.equal(calls.length, 41);
+        assert.equal(calls.reduce((a, c) => a + c.len, 0), 240);
+        assertMonotonic(outMix, 999.5, 'mixed-200');
+
+        // sum === 0 with full > 0 distributes evenly and ends at full.
+        install();
+        fullOverride = () => 140;
+        segOverride = () => 0;
+        const outZeroSum = measureRun('400 14px sans-serif', 'b'.repeat(70), false, '', new Uint32Array([0, 70, 70]), makeEnds(70));
+        assertMonotonic(outZeroSum, 140, 'zero-sum');
+        assert.ok(Math.abs(outZeroSum[34] - 70) < 1e-9);
+
+        // full === 0 (or NaN / negative) returns all zeros without measuring isolated graphemes.
+        for (const bad of [0, Number.NaN, -5]) {
+            install();
+            fullOverride = () => bad;
+            segOverride = () => 10;
+            const outBad = measureRun('400 14px sans-serif', 'c'.repeat(70), false, '', new Uint32Array([0, 70, 70]), makeEnds(70));
+            assert.equal(calls.length, 1);
+            assert.ok(outBad.every((v) => v === 0));
+        }
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('measureRun preserves decreasing short-word prefixes and tracks outIdx across mixed short/long/short spans', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const calls = [];
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        measureText(t) {
+            calls.push(t);
+            if (t === 'A') return { width: 10 };
+            if (t === 'AB') return { width: 8 };
+            if (t.length === 80) return { width: 400 };
+            if (t === '\u0628') return { width: 7 };
+            if (t === 'X') return { width: 12 };
+            if (t === 'XY') return { width: 9 };
+            return { width: t.length * 5 };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const longWord = '\u0628'.repeat(80);
+        const text = `AB ${longWord} XY`;
+        // Span 0: "AB" [0..2], count 2; Span 1: longWord [3..83], count 80; Span 2: "XY" [84..86], count 2.
+        const spans = new Uint32Array([0, 2, 2, 3, 83, 80, 84, 86, 2]);
+        const ends = new Uint32Array([
+            1, 2,
+            ...Array.from({ length: 80 }, (_, i) => i + 1),
+            1, 2,
+        ]);
+        const out = measureRun('400 14px sans-serif', text, false, 'en', spans, ends);
+        assert.equal(out.length, 84);
+        // Short span 0 preserves exact decreasing widths `[10, 8]`.
+        assert.deepEqual(Array.from(out.slice(0, 2)), [10, 8]);
+        // Long span 1 uses deduplicated linear path (full + single grapheme) ending at exact 400.
+        assert.equal(out[2], 5);
+        assert.equal(out[81], 400);
+        for (let i = 3; i <= 81; i++) {
+            assert.ok(out[i] >= out[i - 1], `non-monotonic at ${i}`);
+        }
+        // Short span 2 starts cleanly at outIdx 82 and preserves `[12, 9]`.
+        assert.deepEqual(Array.from(out.slice(82, 84)), [12, 9]);
+        // Total measureText calls: 2 ("A","AB") + 2 (longWord,"\u0628") + 2 ("X","XY") = 6.
+        assert.equal(calls.length, 6);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('measureRun with 1-grapheme spans matches isolated rasterizeBatch widths under CJK chws narrowing', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const narrowed = new Map([
+        ['（主', 24],
+        ['點）', 24],
+        ['點）：', 40],
+        ['）：', 24],
+    ]);
+    const measured = [];
+    const draws = [];
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        measureText(text) {
+            measured.push(text);
+            const width = narrowed.get(text) ?? text.length * 16;
+            return {
+                width,
+                actualBoundingBoxLeft: 0,
+                actualBoundingBoxRight: width,
+                actualBoundingBoxAscent: 14,
+                actualBoundingBoxDescent: 2,
+            };
+        },
+        clearRect() { draws.length = 0; },
+        fillText(text, x, y) { draws.push({ text, x, y }); },
+        getImageData(_x, _y, w, h) {
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const px = Math.max(0, Math.min(w - 1, Math.floor(d.x)));
+                const off = px * 4;
+                data[off] = 255;
+                data[off + 1] = 255;
+                data[off + 2] = 255;
+                data[off + 3] = 220;
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font = '400 16px system-ui, sans-serif';
+        const text = '（主論點）：';
+
+        // Contextual prefix spans under `chws` narrow `（主` to 24px (leaving only 8px for `主`).
+        const prefixWidths = measureRun(
+            font,
+            text,
+            false,
+            'zh-Hant',
+            new Uint32Array([0, 2, 2, 2, 3, 1, 3, 6, 3]),
+            new Uint32Array([1, 2, 1, 1, 2, 3]),
+        );
+        assert.deepEqual(Array.from(prefixWidths), [16, 24, 16, 16, 24, 40]);
+
+        // Batched 1-grapheme spans measure every grapheme in isolation (matching `rasterizeBatch`).
+        measured.length = 0;
+        const isoWidths = measureRun(
+            font,
+            text,
+            false,
+            'zh-Hant',
+            new Uint32Array([0, 1, 1, 1, 2, 1, 2, 3, 1, 3, 4, 1, 4, 5, 1, 5, 6, 1]),
+            new Uint32Array([1, 1, 1, 1, 1, 1]),
+        );
+        assert.deepEqual(Array.from(isoWidths), [16, 16, 16, 16, 16, 16]);
+        assert.deepEqual(measured, ['（', '主', '論', '點', '）', '：']);
+
+        const packed = rasterizeBatch(
+            font,
+            false,
+            'zh-Hant',
+            text,
+            new Uint32Array([1, 2, 3, 4, 5, 6]),
+            new Float64Array(6),
+        );
+        const view = new DataView(packed.buffer);
+        let off = 0;
+        for (let i = 0; i < 6; i++) {
+            const w = view.getInt32(off, true);
+            const h = view.getInt32(off + 4, true);
+            const left = view.getInt32(off + 8, true);
+            const color = view.getInt32(off + 16, true);
+            off += 20;
+            assert.equal(color, 0);
+            assert.equal(left, -1);
+            assert.equal(w - 2, isoWidths[i], `glyph ${i} isolated raster width matches advance`);
+            off += w * h;
+        }
+        assert.equal(off, packed.length);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('rasterize and rasterizeBatch keep subpixel-AA monochrome text as alpha masks while preserving colour emoji', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const glyphs = new Map([
+        // Plain grayscale-AA monochrome glyph.
+        ['a', { mono: true, pixels: [[255, 255, 255, 210]] }],
+        // Subpixel-AA monochrome glyphs with unequal RGB edge fringes on the #fff pass.
+        ['n', { mono: true, pixels: [[255, 255, 255, 255], [255, 80, 255, 110], [117, 47, 117, 180]] }],
+        ['r', { mono: true, pixels: [[57, 142, 255, 230], [255, 255, 255, 240]] }],
+        ['@', { mono: true, pixels: [[255, 120, 40, 200], [15, 0, 0, 60]] }],
+        // Genuine colour glyphs ignore fillStyle (chromatic, greyscale, and pure black).
+        ['🔥', { mono: false, pixels: [[255, 100, 0, 128]] }],
+        ['⚙', { mono: false, pixels: [[140, 140, 140, 255]] }],
+        ['🖤', { mono: false, pixels: [[0, 0, 0, 255]] }],
+    ]);
+    const readbackDims = [];
+    const draws = [];
+    const probeDraws = [];
+    const canvas = { width: 64, height: 64 };
+    const ctx = {
+        canvas,
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        measureText(text) {
+            const w = text === '🔥' || text === '🖤' ? 12 : 8;
+            return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3 };
+        },
+        clearRect() { draws.length = 0; },
+        fillText(text, x, y) {
+            draws.push({ text, x, y, fillStyle: this.fillStyle });
+            if (this.fillStyle === '#000') probeDraws.push({ text, x });
+        },
+        getImageData(_x, _y, w, h) {
+            readbackDims.push([w, h]);
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const spec = glyphs.get(d.text);
+                if (!spec) continue;
+                const baseX = Math.max(0, Math.floor(d.x));
+                for (let i = 0; i < spec.pixels.length && baseX + i < w; i++) {
+                    const [r, g, b, a] = spec.pixels[i];
+                    const off = (baseX + i) * 4;
+                    if (spec.mono && d.fillStyle === '#000') {
+                        data[off] = 0;
+                        data[off + 1] = 0;
+                        data[off + 2] = 0;
+                        data[off + 3] = a;
+                    } else {
+                        data[off] = r;
+                        data[off + 1] = g;
+                        data[off + 2] = b;
+                        data[off + 3] = a;
+                    }
+                }
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font = '400 14px Roboto, sans-serif';
+        for (const [ch, expectedColor] of [['a', 0], ['n', 0], ['r', 0], ['@', 0], ['🔥', 1], ['⚙', 1], ['🖤', 1]]) {
+            const out = rasterize(font, ch, false, '', 0.25);
+            const head = new DataView(out.buffer);
+            const w = head.getInt32(0, true);
+            const h = head.getInt32(4, true);
+            const color = head.getInt32(16, true);
+            assert.equal(color, expectedColor, `rasterize('${ch}') color flag`);
+            assert.equal(out.length, 20 + w * h * (expectedColor ? 4 : 1));
+            if (ch === 'n') {
+                assert.ok(out.slice(20).includes(180), 'alpha mask retains fringe pixel coverage');
+            }
+        }
+
+        // Batched strip packs all suspect glyphs into one #000 confirmation readback.
+        readbackDims.length = 0;
+        probeDraws.length = 0;
+        const seq = ['a', 'n', 'r', '@', '🔥', '⚙', '🖤'];
+        const phases = new Float64Array([0, 0.25, 0.5, 0.75, 0.25, 0, 0.5]);
+        let texts = '';
+        const ends = [];
+        for (const ch of seq) {
+            texts += ch;
+            ends.push(texts.length);
+        }
+        const packed = rasterizeBatch(font, false, '', texts, new Uint32Array(ends), phases);
+        assert.equal(readbackDims.length, 2, 'one #fff strip readback plus one batched #000 probe');
+        assert.ok(readbackDims[1][0] < readbackDims[0][0], 'probe strip excludes non-suspect glyph a');
+        assert.deepEqual(probeDraws.map((d) => d.text), ['n', 'r', '@', '🔥', '⚙', '🖤']);
+        for (let i = 0; i < probeDraws.length; i++) {
+            const expectedPhase = phases[i + 1];
+            const actualFrac = probeDraws[i].x - Math.floor(probeDraws[i].x);
+            assert.ok(Math.abs(actualFrac - expectedPhase) < 1e-9, `probe preserves phase for ${probeDraws[i].text}`);
+        }
+
+        const view = new DataView(packed.buffer);
+        const expected = [0, 0, 0, 0, 1, 1, 1];
+        let off = 0;
+        for (let i = 0; i < seq.length; i++) {
+            const w = view.getInt32(off, true);
+            const h = view.getInt32(off + 4, true);
+            const color = view.getInt32(off + 16, true);
+            off += 20;
+            assert.equal(color, expected[i], `rasterizeBatch('${seq[i]}') color flag`);
+            off += w * h * (color ? 4 : 1);
+        }
+        assert.equal(off, packed.length);
     } finally {
         _resetCanvasForTests();
         if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);

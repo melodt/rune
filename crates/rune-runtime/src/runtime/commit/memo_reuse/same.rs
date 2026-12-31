@@ -73,6 +73,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         clip_corners,
         cutouts,
         icon_stroke_scale,
+        icon_coverage_bands,
         icon_anim_rate,
         icon_playback,
         gradient,
@@ -177,6 +178,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
     }) && a.surface_place == *surface_place && a.border_bottom == *border_bottom && a.border_sides == *border_sides && a.border_layout == *border_layout && a.border_dash == *border_dash
         && a.border_dash_phase == *border_dash_phase && a.shadows == *shadows && a.alpha_cast == *alpha_cast && a.shadow_outside == *shadow_outside
         && opt_box_eq(&a.blur_motion, blur_motion) && a.clip_corners == *clip_corners && a.cutouts == *cutouts
+        && a.icon_coverage_bands == *icon_coverage_bands
         && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
         && opt_box_eq(&a.gradient, gradient) && opt_box_eq(&a.radial, radial)
         && a.outline == *outline && opt_rc_eq(&a.shape, shape)

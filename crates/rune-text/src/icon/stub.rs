@@ -41,6 +41,7 @@ pub(crate) fn rasterize_icon(
     _facing: Facing,
     _stroke_scale: f32,
     _atlas: &mut Atlas,
+    _phase: Option<[i8; 2]>,
 ) -> Rasterized {
     Rasterized::Empty
 }

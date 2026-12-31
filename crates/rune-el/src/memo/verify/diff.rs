@@ -256,6 +256,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         clip_corners,
         cutouts,
         icon_stroke_scale,
+        icon_coverage_bands,
         icon_anim_rate,
         icon_playback,
         gradient,
@@ -372,6 +373,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && a.clip_corners == *clip_corners
         && a.cutouts == *cutouts
         && f32_eq(a.icon_stroke_scale, *icon_stroke_scale)
+        && a.icon_coverage_bands == *icon_coverage_bands
         && a.icon_anim_rate == *icon_anim_rate
         && a.icon_playback == *icon_playback
         && opt_box_eq(&a.gradient, gradient)

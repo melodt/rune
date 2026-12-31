@@ -74,6 +74,7 @@ impl PaintContentIconCoreExt for RuntimeCore {
             _ => crate::text::Facing::Upright,
         };
         let stroke_scale = n.vis.icon_stroke_scale;
+        let bands = n.vis.icon_coverage_bands;
         let anim_rate = n.vis.icon_anim_rate;
         let icon_playback = self
             .scene
@@ -163,7 +164,17 @@ impl PaintContentIconCoreExt for RuntimeCore {
         } else if resting && exact > 1e-4 && kind != crate::text::IconKind::Color {
             let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
             let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0], rigid_shift[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1], rigid_shift[1])];
-            if let Some(q) = self.text.icon_quad_sized_scaled_source(ic, (canvas, exact), at, facing, stroke_scale) {
+            let q = if bands && facing == crate::text::Facing::Upright && kind == crate::text::IconKind::Mono
+                && !b.rotated && !b.rigid_gliding.into_iter().any(|gliding| gliding)
+                && at.iter().all(|v| v.fract() == 0.0)
+            {
+                let offset = [r_exact[0] + (w_exact - exact) * 0.5 - at[0],
+                              r_exact[1] + (h_exact - exact) * 0.5 - at[1]];
+                self.text.icon_quad_coverage_bands(ic, (canvas, exact), at, stroke_scale, offset)
+            } else {
+                self.text.icon_quad_sized_scaled_source(ic, (canvas, exact), at, facing, stroke_scale)
+            };
+            if let Some(q) = q {
                 self.push_icon(icon_inst(&q, at, canvas as f32, 0.0, premul(color, o, srgb), clip, fade));
             }
         } else if let Some((canvas, side, at, draw_side)) = settling_mono && kind != crate::text::IconKind::Color {

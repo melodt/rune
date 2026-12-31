@@ -66,6 +66,8 @@ pub(super) struct IconKey {
     pub(super) size: u32,
     /// Quantized `El::icon_stroke_scale` (`icon::stroke_scale::quantize`).
     pub(super) stroke_scale: u16,
+    /// Zero is the normal rasterizer. Coverage bands use one code per XY quarter-pixel phase.
+    pub(super) phase: u8,
 }
 
 #[derive(Clone, Copy)]

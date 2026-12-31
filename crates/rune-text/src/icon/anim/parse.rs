@@ -8,6 +8,7 @@
 use rune_svg::{Cap, Fill, Join, Transform};
 
 use super::super::convex;
+use super::super::xml::{Tok, XmlScanner};
 use super::super::dash::{self, DashArray, MAX_DASH_VAL};
 
 mod keys;
@@ -15,7 +16,7 @@ mod scan;
 mod track;
 
 pub(super) use scan::rotate_transform;
-use scan::{Tok, XmlScanner, find_attr, parse_bounded_numbers, parse_dim, parse_finite, parse_opacity_opt, parse_transform_bounded};
+use scan::{find_attr, parse_bounded_numbers, parse_dim, parse_finite, parse_opacity_opt, parse_transform_bounded};
 use track::parse_track;
 
 /// Shared defence-in-depth caps sourced directly from `rune_image::SvgLimits`.
@@ -40,7 +41,6 @@ pub const MAX_SCALE: f32 = rune_image::SvgLimits::MAX_SCALE;
 pub const MAX_SKEW_DEG: f32 = rune_image::SvgLimits::MAX_SKEW_DEG;
 pub const MIN_SPLINE_Y: f32 = rune_image::SvgLimits::MIN_SPLINE_Y;
 pub const MAX_SPLINE_Y: f32 = rune_image::SvgLimits::MAX_SPLINE_Y;
-const MAX_ATTRS_PER_TAG: usize = rune_image::SvgLimits::MAX_ATTRS_PER_TAG;
 
 const NON_RENDERING: [&str; 15] = [
     "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker",

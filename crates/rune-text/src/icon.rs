@@ -9,6 +9,7 @@ pub(crate) mod anim;
 pub(crate) mod area;
 mod clip;
 pub(crate) mod color;
+mod coverage_bands;
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 #[path = "icon/color_canvas/web.rs"]
 mod color_canvas;
@@ -26,6 +27,7 @@ pub(crate) mod stroke_scale;
 #[allow(dead_code, unused_imports, clippy::duplicate_mod)]
 mod stub;
 mod view_box;
+mod xml;
 
 pub use dynamic::{
     DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey,
@@ -180,14 +182,16 @@ pub(crate) fn shrink_idle_scratch() {
 /// `icon` drawn `size` device pixels across (its viewBox's scale) on a `px` × `px` canvas,
 /// `px` the size rounded up, so an icon at a fractional size keeps its exact scale and its canvas
 /// lands 1:1 on the device grid, as Chromium paints an SVG at its scale from a snapped origin.
-pub(super) fn rasterize_icon(icon: dynamic::IconData<'_>, (px, size): (u32, f32), facing: Facing, stroke_scale: f32, atlas: &mut Atlas) -> Rasterized {
+pub(super) fn rasterize_icon(icon: dynamic::IconData<'_>, (px, size): (u32, f32), facing: Facing, stroke_scale: f32, atlas: &mut Atlas, phase: Option<[i8; 2]>) -> Rasterized {
     if px == 0 {
         return Rasterized::Empty;
     }
     if px.saturating_add(4) > super::ATLAS_SIZE {
         return Rasterized::Unplaced;
     }
-    let mut cov = icon_coverage_at(icon, px, size, Point::new(0.0, 0.0), stroke_scale);
+    let mut cov = phase
+        .and_then(|phase| coverage_bands::rasterize(icon, px, size, phase))
+        .unwrap_or_else(|| icon_coverage_at(icon, px, size, Point::new(0.0, 0.0), stroke_scale));
     if facing == Facing::Mirrored {
         cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
     }

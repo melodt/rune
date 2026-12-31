@@ -414,6 +414,13 @@ pub(super) fn parse(d: &str) -> Vec<El> {
     out.0
 }
 
+/// The same SVG path parser, requiring the entire path to be valid.
+pub(super) fn parse_complete(d: &str) -> Option<Vec<El>> {
+    let mut out = Elements(Vec::new());
+    rune_shape::parse_svg_path(d, &mut out)?;
+    Some(out.0)
+}
+
 struct Elements(Vec<El>);
 
 fn v(p: [f32; 2]) -> V {

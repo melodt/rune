@@ -65,6 +65,11 @@ impl El {
         /// `currentColor` draws it (`@opencode/ui` FileIcon's `mono`): a file tab's badge in one
         /// colour until the tab is selected or hovered. A monochrome icon draws as it always does.
         [vis_cold(icon_one_color)] icon_one_color() => true;
+        /// Uses coverage bands for a small, upright monochrome SVG icon resting on the device grid.
+        /// The mask keeps the fractional origin in quarter-device-pixel steps. The SVG must be a
+        /// single, untransformed `currentColor` fill with a simple concave outline. Other SVGs,
+        /// swapped icons, mirrored icons and moving icons use the standard rasterizer.
+        [vis_cold(icon_coverage_bands)] icon_coverage_bands() => true;
         /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`]
         /// by `scale` (default `1.0`), keeping strokes optically balanced across small and large
         /// sizes. Applies to monochrome, animated monochrome, and multi-colour SVG icons; non-finite

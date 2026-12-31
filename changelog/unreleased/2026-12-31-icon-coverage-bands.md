@@ -1,0 +1,1 @@
+- `El::icon_coverage_bands()` lets individual monochrome SVG icons preserve fractional device-pixel placement in a coverage-band mask while resting on the pixel grid.

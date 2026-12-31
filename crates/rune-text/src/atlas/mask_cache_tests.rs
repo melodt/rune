@@ -21,7 +21,7 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         assert!(text.icon_quad_sized(&ICON, size, [0.0, 0.0], facing).is_some());
         assert_eq!(text.atlas.icons.len(), before + 1, "each ask is an atlas entry of its own");
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
-        let key = super::super::IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+        let key = super::super::IconKey { phase: 0, icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
         let page = text.atlas.page_data(usize::from(g.page)).expect("its page");
         (0..u32::from(g.h)).flat_map(|row| {
@@ -97,7 +97,7 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
     let read_slot = |text: &mut TextSystem, scale: f32| -> Vec<u8> {
         let q = text.icon_quad_sized_scaled(&STROKED, (24, 24.0), [0.0, 0.0], Facing::Upright, scale).expect("placed");
         let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
-        let key = super::super::IconKey { icon: IconCacheKey::Static(&STROKED as *const Icon as usize), size: 24, stroke_scale: scale_q };
+        let key = super::super::IconKey { phase: 0, icon: IconCacheKey::Static(&STROKED as *const Icon as usize), size: 24, stroke_scale: scale_q };
         let g = text.atlas.icons[&key].expect("entry");
         let page = text.atlas.page_data(usize::from(g.page)).expect("page");
         let _ = q;
@@ -433,6 +433,7 @@ fn trim_masks_prunes_evicted_icon_keys_and_preserves_live_ones() {
     let dummy_stable = StableKey::icon(&ICON, 16, 0);
     for i in 0..128u32 {
         let stale = super::super::IconKey {
+            phase: 0,
             icon: IconCacheKey::Static(0x1000 + i as usize),
             size: 16 + i,
             stroke_scale: 0,
@@ -1044,4 +1045,40 @@ fn replaced_font_blob_stays_resolvable_until_atlas_reset() {
     assert!(ts.font_state.fonts.blob_by_id(old_id).is_none());
     assert!(ts.mask_font_blob(old_id).is_none());
     assert_eq!(ts.font_state.fonts.blob_by_id(new_id).map(|b| b.id()), Some(new_id));
+}
+#[test]
+fn coverage_bands_phases_are_distinct_and_never_read_or_write_default_persistent_masks() {
+    let mut first = TextSystem::default();
+    let size = (18, 18.0);
+    let src = crate::IconSource::Static(&ICON);
+    let default = first.icon_quad_sized(&ICON, size, [0.0; 2], Facing::Upright).unwrap();
+    let mut seen = vec![default.uv];
+    for phase in [[0.0; 2], [-0.5, 0.0], [0.0, -0.5], [-0.5; 2]] {
+        let band = first.icon_quad_coverage_bands(&src, size, [0.0; 2], 1.0, phase).unwrap();
+        assert!(!seen.contains(&band.uv));
+        seen.push(band.uv);
+        let reused = first.icon_quad_coverage_bands(&src, size, [20.0; 2], 1.0, phase).unwrap();
+        assert_eq!(reused.uv, band.uv);
+    }
+    let saved = first.mask_snapshot(7).encode();
+    let mut cache = decode(&saved, Some(7)).unwrap();
+    assert_eq!(cache.len(), 1);
+    cache.data.fill(0x5a);
+    let mut second = TextSystem::default();
+    second.raster.masks.offered = Some(Arc::new(cache));
+    let data = |text: &TextSystem, q: crate::GlyphQuad| {
+        let page = text.atlas.page_data(q.atlas_page()).unwrap();
+        let [x, y] = q.atlas_uv().map(|v| v as usize);
+        (y..y + 18).flat_map(|row| {
+            let at = row * ATLAS_SIZE as usize + x;
+            page[at..at + 18].iter().copied()
+        }).collect::<Vec<_>>()
+    };
+    let band = second.icon_quad_coverage_bands(&src, size, [0.0; 2], 1.0, [-0.5; 2]).unwrap();
+    let original = first.icon_quad_coverage_bands(&src, size, [0.0; 2], 1.0, [-0.5; 2]).unwrap();
+    assert_eq!(data(&second, band), data(&first, original));
+    let loaded = second.icon_quad_sized(&ICON, size, [0.0; 2], Facing::Upright).unwrap();
+    assert!(data(&second, loaded).into_iter().all(|byte| byte == 0x5a));
+    let outside = second.icon_quad_coverage_bands(&src, size, [0.0; 2], 1.0, [0.75, 0.0]).unwrap();
+    assert_eq!(outside.uv, loaded.uv);
 }

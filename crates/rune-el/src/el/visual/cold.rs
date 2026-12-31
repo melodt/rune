@@ -105,6 +105,7 @@ pub struct VisualRare {
     #[doc(hidden)] pub cutouts: Vec<[f32; 4]>,
     /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
     #[doc(hidden)] pub icon_stroke_scale: f32,
+    #[doc(hidden)] pub icon_coverage_bands: bool,
     /// Per-element animated SVG icon sampling rate (`El::icon_anim_fps`); default `30.0` Hz.
     #[doc(hidden)] pub icon_anim_rate: crate::AnimRate,
     /// Per-element animated SVG icon playback control (`El::icon_playback`); default `AUTO`.
@@ -419,6 +420,7 @@ impl Empty for VisualRare {
         clip_corners: None,
         cutouts: Vec::new(),
         icon_stroke_scale: 1.0,
+        icon_coverage_bands: false,
         icon_anim_rate: crate::AnimRate::ICON_DEFAULT,
         icon_playback: crate::AnimPlayback::AUTO,
         gradient: None,

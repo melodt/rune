@@ -573,6 +573,10 @@ name = "pixel_stability"
 required-features = ["devtools"]
 
 [[test]]
+name = "icon_coverage_bands"
+required-features = ["cpu-boot", "devtools", "text-full"]
+
+[[test]]
 name = "nested_fold_stability"
 required-features = ["devtools", "virtual-list"]
 

@@ -342,17 +342,8 @@ impl RasterState {
         facing: Facing,
         stroke_scale: f32,
     ) -> Option<GlyphQuad> {
-        let icon = icon::swapped(icon);
-        let key_id = IconCacheKey::Static(std::ptr::from_ref(icon).addr());
-        self.icon_quad_inner(
-            atlas,
-            Some(icon),
-            IconData::from_icon(icon),
-            key_id,
-            sized,
-            origin,
-            facing,
-            stroke_scale,
+        self.icon_quad_sized_scaled_source(
+            atlas, &IconSource::Static(icon), sized, origin, facing, stroke_scale, None,
         )
     }
 
@@ -364,10 +355,15 @@ impl RasterState {
         origin: [f32; 2],
         facing: Facing,
         stroke_scale: f32,
+        phase: Option<[i8; 2]>,
     ) -> Option<GlyphQuad> {
         match icon {
-            IconSource::Static(ic) => {
-                self.icon_quad_sized_scaled(atlas, ic, sized, origin, facing, stroke_scale)
+            IconSource::Static(original) => {
+                let icon = icon::swapped(original);
+                let phase = phase.filter(|_| std::ptr::eq(icon, *original) && facing == Facing::Upright);
+                let key = IconCacheKey::Static(std::ptr::from_ref(icon).addr());
+                self.icon_quad_inner(atlas, Some(icon), IconData::from_icon(icon), key,
+                                     phase, sized, origin, facing, stroke_scale)
             }
             IconSource::Dynamic(owned) => {
                 let key_id = IconCacheKey::Dynamic(owned.id());
@@ -376,6 +372,7 @@ impl RasterState {
                     None,
                     IconData::from_owned(owned),
                     key_id,
+                    None,
                     sized,
                     origin,
                     facing,
@@ -392,6 +389,7 @@ impl RasterState {
         static_icon: Option<&'static Icon>,
         data: IconData<'_>,
         icon_key: IconCacheKey,
+        phase: Option<[i8; 2]>,
         (px, size): (u32, f32),
         origin: [f32; 2],
         facing: Facing,
@@ -401,6 +399,7 @@ impl RasterState {
         let (stroke_q, stroke_scale) = icon::stroke_scale::quantize(stroke_scale);
         let key = IconKey {
             icon: icon_key,
+            phase: phase.map_or(0, |[x, y]| (1 + (x + 2) * 5 + (y + 2)) as u8),
             size: px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31),
             stroke_scale: stroke_q,
         };
@@ -413,9 +412,10 @@ impl RasterState {
                 e
             }
             None => {
-                let hit = static_icon.and_then(|ic| self.cached_icon(atlas, ic, px, key));
+                // Only default masks have a persistent key. Opt-in masks stay in the live atlas.
+                let hit = static_icon.filter(|_| phase.is_none()).and_then(|ic| self.cached_icon(atlas, ic, px, key));
                 match hit.unwrap_or_else(|| {
-                    rasterize_icon(data, (px, size), facing, stroke_scale, atlas)
+                    rasterize_icon(data, (px, size), facing, stroke_scale, atlas, phase)
                 }) {
                     Rasterized::Placed(g) => {
                         atlas.icons.insert(key, Some(g));
